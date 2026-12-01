@@ -4,9 +4,10 @@
 """
 from fastapi import APIRouter
 
-from . import endpoints
+from . import ai_file, endpoints
 
 router = APIRouter()
+router.include_router(ai_file.router)
 router.include_router(endpoints.router)
 
 __all__ = ["router"]

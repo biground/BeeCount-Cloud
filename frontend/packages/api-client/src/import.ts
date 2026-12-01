@@ -77,6 +77,7 @@ export type ImportStats = {
 export type ImportTransactionSample = {
   tx_type: 'expense' | 'income' | 'transfer'
   amount: string
+  currency_code?: string | null
   happened_at: string
   note: string | null
   category_name: string | null
@@ -101,6 +102,53 @@ export type ImportSummary = {
   stats: ImportStats
   sample_rows: Array<Record<string, string>>
   sample_transactions: ImportTransactionSample[]
+}
+
+export type AiFileTransaction = {
+  type: 'expense' | 'income' | 'transfer'
+  amount: number
+  happened_at: string
+  category: string
+  subcategory: string
+  account: string
+  from_account: string
+  to_account: string
+  merchant: string
+  note: string
+  tags: string[]
+  currency: string
+}
+
+export type AiFilePreview = {
+  preview_id: string
+  expires_at: string
+  ledger_id: string
+  source_format: string
+  sheet_mappings: Record<string, Record<string, string | null>>
+  estimated_count: number
+  duplicate_count: number
+  ignored_count: number
+  ignored_rows: Array<Record<string, string>>
+  income_total: number | null
+  expense_total: number | null
+  totals_by_currency: Record<string, { income: number; expense: number }>
+  sample_transactions: AiFileTransaction[]
+}
+
+export async function previewAiFile(token: string, file: File, ledgerId: string): Promise<AiFilePreview> {
+  const form = new FormData()
+  form.append('file', file)
+  form.append('ledger_id', ledgerId)
+  form.append('tz_offset_minutes', String(-new Date().getTimezoneOffset()))
+  const response = await fetch(`${API_BASE}/import/ai-file/preview`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: form,
+  })
+  if (!response.ok) throw await extractApiError(response)
+  return response.json() as Promise<AiFilePreview>
+}
+
+export function commitAiFile(token: string, previewId: string): Promise<{ accepted: number }> {
+  return authedPost('/import/ai-file/commit', token, { preview_id: previewId })
 }
 
 /** SSE 事件类型 */

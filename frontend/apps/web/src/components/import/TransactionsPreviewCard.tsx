@@ -10,6 +10,7 @@ import type { ImportTransactionSample } from '@beecount/api-client'
 interface Props {
   samples: ImportTransactionSample[]
   totalRows: number
+  showSourceRowNumbers?: boolean
 }
 
 /**
@@ -17,7 +18,7 @@ interface Props {
  *
  * 不满意 → 点顶部「编辑映射」改 mapping → 重 preview → 这里跟着变。
  */
-export function TransactionsPreviewCard({ samples, totalRows }: Props) {
+export function TransactionsPreviewCard({ samples, totalRows, showSourceRowNumbers = true }: Props) {
   const t = useT()
   return (
     <Card className="bc-panel">
@@ -37,7 +38,7 @@ export function TransactionsPreviewCard({ samples, totalRows }: Props) {
           </p>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-[11px]">
+            <table className={`w-full text-[11px] ${showSourceRowNumbers ? '' : 'min-w-[720px]'}`}>
               <thead className="bg-muted/30 text-[10px] uppercase tracking-wider text-muted-foreground">
                 <tr>
                   <th className="px-3 py-2 text-left">#</th>
@@ -54,7 +55,7 @@ export function TransactionsPreviewCard({ samples, totalRows }: Props) {
                 {samples.map((tx, idx) => (
                   <tr key={idx} className="hover:bg-muted/20">
                     <td className="px-3 py-1.5 text-muted-foreground">
-                      L{tx.source_row_number}
+                      {showSourceRowNumbers ? `L${tx.source_row_number}` : idx + 1}
                     </td>
                     <td className="px-3 py-1.5 font-mono">{formatDate(tx.happened_at)}</td>
                     <td className="px-3 py-1.5">
@@ -69,6 +70,7 @@ export function TransactionsPreviewCard({ samples, totalRows }: Props) {
                     }`}>
                       {tx.tx_type === 'expense' ? '−' : tx.tx_type === 'income' ? '+' : ''}
                       {formatAmount(tx.amount)}
+                      {tx.currency_code ? ` ${tx.currency_code}` : ''}
                     </td>
                     <td className="px-3 py-1.5">
                       {tx.parent_category_name ? (

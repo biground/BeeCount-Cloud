@@ -22,6 +22,7 @@ import {
 } from '@beecount/api-client'
 
 import { FieldMappingDialog } from '../../components/import/FieldMappingDialog'
+import { AiFileImport } from '../../components/import/AiFileImport'
 import { FileDropZone } from '../../components/import/FileDropZone'
 import { ImportProgressDialog } from '../../components/import/ImportProgressDialog'
 import { ImportStatsCard } from '../../components/import/ImportStatsCard'
@@ -154,6 +155,8 @@ export function ImportPage() {
         </Button>
         <h1 className="text-lg font-semibold">{t('import.pageTitle')}</h1>
       </div>
+
+      <AiFileImport initialLedger={initialLedger} />
 
       {phase === 'idle' || (phase === 'uploading' && !summary) ? (
         <Card className="bc-panel">

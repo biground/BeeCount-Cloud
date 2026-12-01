@@ -88,21 +88,31 @@ RESOURCES: dict[str, tuple[type[UserCategoryProjection | UserAccountProjection |
 
 
 def _write(db, ledger, user, bill, previous, parser, cursors, events, now):
-    def resource(kind, name):
+    def resource(kind, name, parent=None):
         if not name:
             return None
         model, create, key = RESOURCES[kind]
         query = select(model.sync_id).where(model.user_id == ledger.user_id, model.name == name)
+        parent_id = None
         if kind == "category":
             query = query.where(UserCategoryProjection.kind == bill["type"])
+            if parent:
+                parent_id = resource("category", parent)
+                query = query.where(UserCategoryProjection.parent_sync_id == parent_id,
+                                    UserCategoryProjection.parent_name == parent)
         found = db.scalar(query.order_by(model.sync_id).limit(1))
         # Shared ledger editors can reference the owner's dictionary, only owners can extend it.
         if found or ledger.user_id != user.id:
             return found
-        fields = {"name": name, "kind": bill["type"], "currency": ledger.currency}
-        snap, sid = create({}, _payload_with_actor(fields, user))
-        _diff_entity_list(db, ledger, user, "bill-parser", now, [], snap[key], kind, cursors)
-        events.append({"resource_type": kind, "action": "upsert", "sync_id": sid, "payload": snap[key][0]})
+        fields = {"name": name, "kind": bill["type"], "currency": bill.get("currency") or ledger.currency}
+        snapshot = {}
+        if parent:
+            fields.update(parent_sync_id=parent_id, parent_name=parent, level=2)
+            snapshot = {"categories": [{"syncId": parent_id, "name": parent, "kind": bill["type"], "level": 1}]}
+        snap, sid = create(snapshot, _payload_with_actor(fields, user))
+        created = snap[key][-1]
+        _diff_entity_list(db, ledger, user, "bill-parser", now, [], [created], kind, cursors)
+        events.append({"resource_type": kind, "action": "upsert", "sync_id": sid, "payload": created})
         return sid
 
     tags = bill["tags"]
@@ -110,16 +120,25 @@ def _write(db, ledger, user, bill, previous, parser, cursors, events, now):
         tags = [t for t in (previous.tags_csv or "").split(",") if t and t != parser.pending_tag]
     account = bill["account"]
     fields = {"tags": tags, "tag_ids": [sid for name in tags if (sid := resource("tag", name))]}
-    if account:
+    if account and bill["type"] != "transfer":
         fields.update(account_name=account, account_id=resource("account", account))
+    if bill["type"] == "transfer":
+        for prefix, name in (("from", bill.get("from_account") or account), ("to", bill.get("to_account"))):
+            if name:
+                fields.update({f"{prefix}_account_name": name, f"{prefix}_account_id": resource("account", name)})
     if previous:
         old = [_projection_row_to_tx_dict(previous)]
         sid = previous.sync_id
         snapshot = update_transaction({"items": old}, sid, _payload_with_actor(fields, user, ledger=ledger))
     else:
+        category = bill.get("subcategory") or bill["category"]
+        parent = bill["category"] if bill.get("subcategory") and bill["category"] else None
+        note = " · ".join(dict.fromkeys(part for part in (bill["merchant"], bill.get("note")) if part))
         fields.update(tx_type=bill["type"], amount=bill["amount"], happened_at=bill["happened_at"],
-                      note=bill["merchant"], category_name=bill["category"], category_kind=bill["type"],
-                      category_id=resource("category", bill["category"]))
+                      note=note, category_name=category, category_kind=bill["type"],
+                      category_id=resource("category", category, parent))
+        if bill.get("currency"):
+            fields["currency_code"] = bill["currency"]
         old = []
         snapshot, sid = create_transaction({}, _payload_with_actor(fields, user, ledger=ledger))
     item = snapshot["items"][0]
@@ -128,7 +147,7 @@ def _write(db, ledger, user, bill, previous, parser, cursors, events, now):
             "category": item.get("categoryName", ""), "merchant": bill["merchant"], "tags": tags}
 
 
-def process(db, user, external, items, mode):
+def process(db, user, external, items, mode, preparsed=None):
     module = parser_module()
     ledger = target_ledger(db, user.id, external)
     parser = module.BillParser(ledger.currency)
@@ -143,12 +162,16 @@ def process(db, user, external, items, mode):
     known = _known_ids(db, user_id, ledger_id, keys)
     db.rollback()  # Release the connection before waiting for Neon.
     try:
-        parsed = parser.parse([row for row in rows if row["event_id"] not in known], mode)
+        parsed = (preparsed if preparsed is not None else
+                  parser.parse([row for row in rows if row["event_id"] not in known], mode))
     except module.ParseError as exc:
         raise HTTPException(503, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    drafts = {r["event_id"]: r for r in parsed if r["status"] != "duplicate"}
+    drafts: dict[str, dict] = {}
+    for draft in parsed:
+        if draft["status"] != "duplicate":
+            drafts.setdefault(draft["event_id"], draft)
     lock_ledger_for_materialize(db, ledger_id)
     ledger = target_ledger(db, user_id, external)
     known = _known_ids(db, user_id, ledger_id, keys)
