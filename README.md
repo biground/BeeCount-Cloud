@@ -7,6 +7,8 @@
 
 **[BeeCount(蜜蜂记账)](https://github.com/TNT-Likely/BeeCount) App 的自部署同步云端。** 让 iOS / Android / Web 三端共用一份完全属于你的账本 — 无广告、无订阅、无第三方依赖。
 
+Web 概览支持日、周、月、季、年的消费健康度诊断；指标口径、缓存和部署方法见 [消费健康度诊断](./docs/HEALTH_DIAGNOSIS.md)。
+
 ![BeeCount Cloud Web 控制台](./docs/screenshot-zh.png)
 
 > 🤖 **新:用 LLM 直接管理账本** — BeeCount Cloud 内置 [MCP](https://count.beejz.com/docs/mcp) server,在 Claude Desktop / Cursor / Cline 里跟 LLM 自然语言对话就能查询交易、记账、改预算。👉 **[查看 MCP 文档](https://count.beejz.com/docs/mcp)**
