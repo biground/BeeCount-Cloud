@@ -16,6 +16,7 @@ from ..models import (
 )
 from ..models import (
     ReadTxProjection,
+    User,
     UserAccountProjection,
     UserCategoryProjection,
     UserTagProjection,
@@ -62,6 +63,11 @@ def _known_ids(db, user_id, ledger_id, keys):
         Receipt.user_id == user_id, Receipt.ledger_id == ledger_id, Receipt.event_id.in_(keys))))
 
 
+def known_tags(db, ledger):
+    return list(db.scalars(select(UserTagProjection.name).where(
+        UserTagProjection.user_id == ledger.user_id, UserTagProjection.name.is_not(None))))
+
+
 def _match(db, receipt, parser):
     window = timedelta(seconds=parser.rules["dedup_seconds"])
     settlement = timedelta(days=parser.deferred["settlement_days"])
@@ -100,9 +106,14 @@ def _write(db, ledger, user, bill, previous, parser, cursors, events, now):
                 parent_id = resource("category", parent)
                 query = query.where(UserCategoryProjection.parent_sync_id == parent_id,
                                     UserCategoryProjection.parent_name == parent)
-        found = db.scalar(query.order_by(model.sync_id).limit(1))
-        # Shared ledger editors can reference the owner's dictionary, only owners can extend it.
-        if found or ledger.user_id != user.id:
+        if kind == "tag":
+            # ponytail: scan owner tags per label; add a normalized-key index if dictionaries grow large.
+            found = next((tag.sync_id for tag in db.scalars(select(UserTagProjection).where(
+                UserTagProjection.user_id == ledger.user_id)) if tag.name and
+                parser.tag_key(tag.name) == parser.tag_key(name)), None)
+        else:
+            found = db.scalar(query.order_by(model.sync_id).limit(1))
+        if found or (ledger.user_id != user.id and kind != "tag"):
             return found
         fields = {"name": name, "kind": bill["type"], "currency": bill.get("currency") or ledger.currency}
         snapshot = {}
@@ -111,13 +122,17 @@ def _write(db, ledger, user, bill, previous, parser, cursors, events, now):
             snapshot = {"categories": [{"syncId": parent_id, "name": parent, "kind": bill["type"], "level": 1}]}
         snap, sid = create(snapshot, _payload_with_actor(fields, user))
         created = snap[key][-1]
-        _diff_entity_list(db, ledger, user, "bill-parser", now, [], [created], kind, cursors)
+        owner = db.get(User, ledger.user_id) if kind == "tag" else user
+        _diff_entity_list(db, ledger, owner, "bill-parser", now, [], [created], kind, cursors)
+        if kind == "tag":
+            parser.known_tags.append(name)
         events.append({"resource_type": kind, "action": "upsert", "sync_id": sid, "payload": created})
         return sid
 
     tags = bill["tags"]
     if previous:
         tags = [t for t in (previous.tags_csv or "").split(",") if t and t != parser.pending_tag]
+    tags = parser.normalize_tags(tags)
     account = bill["account"]
     fields = {"tags": tags, "tag_ids": [sid for name in tags if (sid := resource("tag", name))]}
     if account and bill["type"] != "transfer":
@@ -150,7 +165,7 @@ def _write(db, ledger, user, bill, previous, parser, cursors, events, now):
 def process(db, user, external, items, mode, preparsed=None):
     module = parser_module()
     ledger = target_ledger(db, user.id, external)
-    parser = module.BillParser(ledger.currency)
+    parser = module.BillParser(ledger.currency, known_tags(db, ledger), auto_tags=True)
     external, ledger_id, user_id = ledger.external_id, ledger.id, user.id
     try:
         rows = module.import_rows(items)
@@ -174,6 +189,7 @@ def process(db, user, external, items, mode, preparsed=None):
             drafts.setdefault(draft["event_id"], draft)
     lock_ledger_for_materialize(db, ledger_id)
     ledger = target_ledger(db, user_id, external)
+    parser.known_tags = known_tags(db, ledger)
     known = _known_ids(db, user_id, ledger_id, keys)
     cursors: list[int] = []
     events: list[dict] = []

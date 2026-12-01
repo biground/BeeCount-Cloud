@@ -33,7 +33,7 @@ def file_host(monkeypatch, tmp_path):
                 "antigravity", "gemini-4-neon", "medium"
             )
             task = Path(options["--task-file"]).read_text(encoding="utf-8")
-            thread = f"codex://threads/file-{len(calls)}"
+            thread = f"codex://threads/file-{len(replies)}"
             if "FILE_MAPPING_JSON\n" in task:
                 data = json.loads(task.split("FILE_MAPPING_JSON\n", 1)[1])
                 calls.append(("mapping", data))
@@ -48,6 +48,10 @@ def file_host(monkeypatch, tmp_path):
                 mapping = {key: next((name for name in names if name in headers), None)
                            for key, names in aliases.items()}
                 replies[thread] = {"source_format": "测试记账 App", "column_mapping": mapping}
+            elif "TAGGING_JSON\n" in task:
+                data = json.loads(task.split("TAGGING_JSON\n", 1)[1])
+                replies[thread] = [{"id": item["id"], "tags": item["transaction"].get("tags") or ["日常消费"]}
+                                   for item in data["transactions"]]
             else:
                 data = json.loads(task.split("FILE_ROWS_JSON\n", 1)[1])
                 calls.append(("rows", data))
@@ -220,7 +224,7 @@ def test_duplicate_ambiguous_rows_commit_the_same_draft_as_preview(api, file_hos
         if argv[1:3] == ["thread", "read"]:
             body = json.loads(response.stdout)
             result = json.loads(body["result"]["text"])
-            if isinstance(result, list) and len(result) == 2:
+            if isinstance(result, list) and len(result) == 2 and "transaction" in result[0]:
                 result[1]["transaction"]["amount"] = 99
                 body["result"]["text"] = json.dumps(result)
                 response.stdout = json.dumps(body)
@@ -290,7 +294,7 @@ def test_non_transaction_rows_are_visible_in_preview(api, file_host, monkeypatch
         if argv[1:3] == ["thread", "read"]:
             body = json.loads(response.stdout)
             result = json.loads(body["result"]["text"])
-            if isinstance(result, list):
+            if isinstance(result, list) and result and "transaction" in result[0]:
                 result[0]["transaction"] = None
                 body["result"]["text"] = json.dumps(result)
                 response.stdout = json.dumps(body)

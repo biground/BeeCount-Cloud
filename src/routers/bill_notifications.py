@@ -7,7 +7,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ..database import get_db
 from ..deps import get_current_user, require_any_scopes
-from ..models import User
+from ..models import Ledger, User
 from ..security import SCOPE_APP_WRITE, SCOPE_WEB_WRITE
 from ..services.bill_notifications import process
 from ..websocket_manager import broadcast_to_ledger
@@ -41,7 +41,7 @@ async def _receive(request, db, user, external, items, mode):
     results, lid, external, cursor, now, events = await run_in_threadpool(process, db, user, external, items, mode)
     if cursor:
         if events:
-            await _broadcast_shared_resource_events(request=request, db=db, owner_user_id=user.id, events=events)
+            await _broadcast_shared_resource_events(request=request, db=db, owner_user_id=db.get(Ledger, lid).user_id, events=events)
         await broadcast_to_ledger(db=db, ws_manager=request.app.state.ws_manager, ledger_id=lid, payload={
             "type": "sync_change", "ledgerId": external, "serverCursor": cursor, "serverTimestamp": now.isoformat(),
         })

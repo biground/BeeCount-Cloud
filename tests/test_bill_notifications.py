@@ -32,7 +32,31 @@ def event(key="one", content="你已成功付款28.50元", package=ALIPAY, at="2
 
 @pytest.fixture
 def api(tmp_path, monkeypatch):
-    monkeypatch.setenv("CODEXHOST_CLI_PATH", "unexpected-model-call-in-local-bill-test")
+    monkeypatch.setenv("CODEXHOST_CLI_PATH", "mock-local-tags")
+    monkeypatch.setenv("BILL_PARSER_RECORDS_DIR", str(tmp_path / "local-records"))
+    replies = {}
+    real_run = subprocess.run
+
+    def local_tags(argv, **kwargs):
+        if argv[0] != "mock-local-tags":
+            return real_run(argv, **kwargs)
+        if argv[1:3] == ["delegate", "start"]:
+            options = dict(zip(argv[3::2], argv[4::2], strict=True))
+            task = Path(options["--task-file"]).read_text(encoding="utf-8")
+            if "TAGGING_JSON\n" not in task:
+                raise FileNotFoundError("unexpected transaction parsing model call")
+            data = json.loads(task.split("TAGGING_JSON\n", 1)[1])
+            thread = "codex://threads/" + options["--request-id"]
+            replies[thread] = [{"id": item["id"], "tags": item["transaction"].get("tags") or ["日常消费"]}
+                               for item in data["transactions"]]
+            result = {"thread": thread}
+        elif argv[1:3] == ["thread", "wait"]:
+            result = {"status": "completed", "timedOut": False}
+        else:
+            result = {"status": "completed", "result": {"text": json.dumps(replies[argv[3]], ensure_ascii=False)}}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(result), "")
+
+    monkeypatch.setattr(subprocess, "run", local_tags)
     engine = create_engine(f"sqlite:///{tmp_path / 'bills.db'}")
     Base.metadata.create_all(engine)
     sessions = sessionmaker(engine, autoflush=False)
@@ -92,14 +116,19 @@ def host(monkeypatch, tmp_path):
             assert options["--thinking"] == os.getenv("BILL_PARSER_THINKING", "medium")
             assert options["--harness"] == "antigravity"
             assert Path(options["--cwd"]).name == "bill-parser-workspace"
-            batch = json.loads(task.split("\nINPUT_JSON\n")[1])
-            batches.append(batch)
-            thread = "codex://threads/" + str(len(batches))
-            replies[thread] = [{"event_id": row["event_id"], "transaction": {
-                "amount": 13.2 if row["event_id"] == "b" else 9.9,
-                "type": "expense", "category": "餐饮", "account": "支付宝",
-                "merchant": "面馆", "tags": [], "happened_at": "2026-11-01T12:00:00+08:00",
-            }} for row in reversed(batch)]
+            thread = "codex://threads/" + options["--request-id"]
+            if "TAGGING_JSON\n" in task:
+                data = json.loads(task.split("TAGGING_JSON\n", 1)[1])
+                replies[thread] = [{"id": item["id"], "tags": item["transaction"].get("tags") or ["日常消费"]}
+                                   for item in data["transactions"]]
+            else:
+                batch = json.loads(task.split("\nINPUT_JSON\n")[1])
+                batches.append(batch)
+                replies[thread] = [{"event_id": row["event_id"], "transaction": {
+                    "amount": 13.2 if row["event_id"] == "b" else 9.9,
+                    "type": "expense", "category": "餐饮", "account": "支付宝",
+                    "merchant": "面馆", "tags": [], "happened_at": "2026-11-01T12:00:00+08:00",
+                }} for row in reversed(batch)]
             data = {"thread": thread}
         elif argv[1:3] == ["thread", "wait"]:
             data = {"status": "completed", "timedOut": False}
@@ -113,7 +142,7 @@ def host(monkeypatch, tmp_path):
     yield batches
     assert not any(path.exists() for path in task_paths)
     records = list((tmp_path / "records").glob("*.json"))
-    assert len(records) == len(batches)
+    assert len(records) == len(replies)
     for path in records:
         assert set(json.loads(path.read_text(encoding="utf-8"))) == {"thread", "started_at", "count"}
 
@@ -229,6 +258,7 @@ def test_failed_model_batch_leaves_no_receipt_or_transaction(api, monkeypatch):
     assert post([event(), event("ai", "午餐流水")]).status_code == 503
     with sessions() as db:
         assert db.scalar(select(ReadTxProjection)) is None
+    monkeypatch.setenv("CODEXHOST_CLI_PATH", "mock-local-tags")
     assert post([event()]).json()["accepted"] == 1
 
 

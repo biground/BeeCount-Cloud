@@ -151,6 +151,34 @@ export function commitAiFile(token: string, previewId: string): Promise<{ accept
   return authedPost('/import/ai-file/commit', token, { preview_id: previewId })
 }
 
+export type ScreenshotPreview = {
+  preview_id: string
+  ledger_id: string
+  transaction: AiFileTransaction
+}
+
+export async function previewScreenshot(token: string, file: File, ledgerId: string): Promise<ScreenshotPreview> {
+  const form = new FormData()
+  form.append('file', file)
+  form.append('ledger_id', ledgerId)
+  form.append('tz_offset_minutes', String(-new Date().getTimezoneOffset()))
+  const response = await fetch(`${API_BASE}/screenshots/parse?auto_record=false`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: form,
+  })
+  if (!response.ok) throw await extractApiError(response)
+  return response.json() as Promise<ScreenshotPreview>
+}
+
+export async function commitScreenshot(token: string, previewId: string): Promise<{ accepted: number }> {
+  const form = new FormData()
+  form.append('preview_id', previewId)
+  const response = await fetch(`${API_BASE}/screenshots/parse`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: form,
+  })
+  if (!response.ok) throw await extractApiError(response)
+  return response.json() as Promise<{ accepted: number }>
+}
+
 /** SSE 事件类型 */
 export type ImportSseEvent =
   | { event: 'stage'; data: { stage: 'accounts' | 'categories' | 'tags' | 'transactions'; done: number; total: number; skipped?: number } }

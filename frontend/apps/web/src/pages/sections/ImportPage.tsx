@@ -23,6 +23,7 @@ import {
 
 import { FieldMappingDialog } from '../../components/import/FieldMappingDialog'
 import { AiFileImport } from '../../components/import/AiFileImport'
+import { ScreenshotImport } from '../../components/import/ScreenshotImport'
 import { FileDropZone } from '../../components/import/FileDropZone'
 import { ImportProgressDialog } from '../../components/import/ImportProgressDialog'
 import { ImportStatsCard } from '../../components/import/ImportStatsCard'
@@ -156,6 +157,7 @@ export function ImportPage() {
         <h1 className="text-lg font-semibold">{t('import.pageTitle')}</h1>
       </div>
 
+      <ScreenshotImport initialLedger={initialLedger} />
       <AiFileImport initialLedger={initialLedger} />
 
       {phase === 'idle' || (phase === 'uploading' && !summary) ? (
