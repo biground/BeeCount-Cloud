@@ -103,6 +103,27 @@ class UserNotificationRead(Base):
     notification_id: Mapped[str] = mapped_column(String(128), primary_key=True)
 
 
+class BillNotificationReceipt(Base):
+    """Durable replay key and matching facts. Raw notifications stay out of the DB."""
+
+    __tablename__ = "bill_notification_receipts"
+    __table_args__ = (
+        Index("ix_bill_receipts_match", "user_id", "ledger_id", "amount_cents", "happened_at"),
+    )
+
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    ledger_id: Mapped[str] = mapped_column(ForeignKey("ledgers.id", ondelete="CASCADE"), primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    tx_id: Mapped[str | None] = mapped_column(String(255))
+    package_name: Mapped[str | None] = mapped_column(String(255))
+    happened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    amount_cents: Mapped[int | None] = mapped_column(BigInteger)
+    tx_type: Mapped[str | None] = mapped_column(String(16))
+    merchant: Mapped[str | None] = mapped_column(Text)
+    order_ref: Mapped[str | None] = mapped_column(String(64))
+    pending: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 class RecoveryCode(Base):
     """2FA 一次性恢复码。启用 2FA 时一次生成 10 个,sha256 hash 存库。"""
 
