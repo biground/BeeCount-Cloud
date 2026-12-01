@@ -31,6 +31,7 @@ from .routers import invites as invites_router
 from .routers import members as members_router
 from .routers import member_stats as member_stats_router
 from .routers import shared_resources as shared_resources_router
+from .routers import health_diagnosis as health_diagnosis_router
 from .mcp import server as mcp_server
 from .websocket_manager import WSConnectionManager
 
@@ -209,6 +210,7 @@ app.include_router(
     tags=["admin-backup"],
 )
 app.include_router(read.router, prefix=f"{settings.api_prefix}/read", tags=["read"])
+app.include_router(health_diagnosis_router.router, prefix=f"{settings.api_prefix}/analytics", tags=["analytics"])
 app.include_router(write.router, prefix=f"{settings.api_prefix}/write", tags=["write"])
 app.include_router(attachments.router, prefix=f"{settings.api_prefix}/attachments", tags=["attachments"])
 app.include_router(profile.router, prefix=f"{settings.api_prefix}/profile", tags=["profile"])

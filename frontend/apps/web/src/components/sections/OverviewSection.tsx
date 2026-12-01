@@ -24,6 +24,7 @@ import { HomeTopAccounts } from '../dashboard/HomeTopAccounts'
 import { AssetCompositionDonut } from '../dashboard/AssetCompositionDonut'
 import { MonthlyTrendBars } from '../dashboard/MonthlyTrendBars'
 import { TopCategoriesList } from '../dashboard/TopCategoriesList'
+import { HealthDiagnosisPanel } from '../dashboard/HealthDiagnosisPanel'
 
 interface Props {
   accounts: WorkspaceAccount[]
@@ -118,6 +119,8 @@ export function OverviewSection({
         </span>
         <span className="h-px flex-1 bg-border/60" aria-hidden />
       </div>
+
+      <HealthDiagnosisPanel />
 
       <div className="grid gap-4 lg:grid-cols-[1fr_1fr]">
         <HomeMonthCategoryDonut ranks={currentMonthCategoryRanks} currency={currency} />

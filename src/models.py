@@ -652,6 +652,17 @@ class ReadTxProjection(Base):
     native_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
+class HealthDiagnosisCache(Base):
+    __tablename__ = "health_diagnosis_cache"
+
+    ledger_id: Mapped[str] = mapped_column(ForeignKey("ledgers.id", ondelete="CASCADE"), primary_key=True)
+    period: Mapped[str] = mapped_column(String(16), primary_key=True)
+    period_start: Mapped[str] = mapped_column(String(10), primary_key=True)
+    tz_offset_minutes: Mapped[int] = mapped_column(Integer, primary_key=True)
+    result: Mapped[dict] = mapped_column(JSON, nullable=False)
+    generated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 Index(
     "ix_read_tx_ledger_time",
     ReadTxProjection.ledger_id,
