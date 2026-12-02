@@ -534,6 +534,7 @@ export function AccountsPage() {
 
   return (
     <>
+      <div className="mb-4 flex justify-end"><Button variant="outline" onClick={() => navigate('/app/portfolio')}>{t('nav.portfolio')}</Button></div>
       {/* 资产汇总卡(统一折算视图)—— 四态:
           - converted===null(无账户):不出卡,账户空态由 AccountsPanel 内部引导。
           - converted.needsBase(多币种未设主币种):出「设置主币种」引导卡,按钮跳设置页。

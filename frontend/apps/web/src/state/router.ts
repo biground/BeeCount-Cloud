@@ -16,6 +16,7 @@ export const APP_SECTIONS: AppSection[] = [
   'calendar',
   'attachments',
   'accounts',
+  'portfolio',
   'categories',
   'tags',
   'budgets',
@@ -43,6 +44,8 @@ function parseWorkspaceSection(parts: string[]): AppSection {
       return 'transactions'
     case 'accounts':
       return 'accounts'
+    case 'portfolio':
+      return 'portfolio'
     case 'categories':
       return 'categories'
     case 'tags':
@@ -87,6 +90,8 @@ function parseRootSection(parts: string[]): AppSection {
       return 'attachments'
     case 'accounts':
       return 'accounts'
+    case 'portfolio':
+      return 'portfolio'
     case 'categories':
       return 'categories'
     case 'tags':
@@ -130,6 +135,8 @@ function parseLegacyLedgerSection(parts: string[]): AppSection {
       return 'attachments'
     case 'accounts':
       return 'accounts'
+    case 'portfolio':
+      return 'portfolio'
     case 'categories':
       return 'categories'
     case 'tags':
@@ -188,6 +195,7 @@ export function parseRoute(pathname: string): AppRoute {
     parts[1] === 'calendar' ||
     parts[1] === 'attachments' ||
     parts[1] === 'accounts' ||
+    parts[1] === 'portfolio' ||
     parts[1] === 'categories' ||
     parts[1] === 'tags' ||
     parts[1] === 'budgets' ||
@@ -222,6 +230,8 @@ export function routePath(route: AppRoute): string {
       return '/app/attachments'
     case 'accounts':
       return '/app/accounts'
+    case 'portfolio':
+      return '/app/portfolio'
     case 'categories':
       return '/app/categories'
     case 'tags':

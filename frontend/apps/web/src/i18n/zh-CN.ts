@@ -760,6 +760,7 @@ const zhCN = {
   'nav.transactions': '交易',
   'nav.calendar': '日历',
   'nav.accounts': '资产',
+  'nav.portfolio': 'A 股持仓',
   'nav.categories': '分类',
   'nav.tags': '标签',
   'nav.budgets': '预算',

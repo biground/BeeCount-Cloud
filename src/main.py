@@ -32,6 +32,7 @@ from .routers import members as members_router
 from .routers import member_stats as member_stats_router
 from .routers import shared_resources as shared_resources_router
 from .routers import health_diagnosis as health_diagnosis_router
+from .routers import portfolio as portfolio_router
 from .mcp import server as mcp_server
 from .websocket_manager import WSConnectionManager
 
@@ -130,6 +131,40 @@ async def stop_mcp_recurring_scheduler() -> None:
             pass
 
 
+@app.on_event("startup")
+async def start_portfolio_quotes() -> None:
+    import asyncio
+    from datetime import datetime, timezone
+    from starlette.concurrency import run_in_threadpool
+    from .services.portfolio import refresh_all
+
+    def tick():
+        with SessionLocal() as db:
+            refresh_all(db, datetime.now(timezone.utc))
+
+    async def loop():
+        while True:
+            try:
+                await run_in_threadpool(tick)
+            except Exception:
+                logging.getLogger(__name__).exception("Portfolio quote refresh failed")
+            await asyncio.sleep(1800)
+
+    app.state.portfolio_quote_task = asyncio.create_task(loop())
+
+
+@app.on_event("shutdown")
+async def stop_portfolio_quotes() -> None:
+    import asyncio
+    task = getattr(app.state, "portfolio_quote_task", None)
+    if task:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
 install_request_middleware(app)
 register_exception_handlers(app)
 
@@ -211,6 +246,7 @@ app.include_router(
 )
 app.include_router(read.router, prefix=f"{settings.api_prefix}/read", tags=["read"])
 app.include_router(health_diagnosis_router.router, prefix=f"{settings.api_prefix}/analytics", tags=["analytics"])
+app.include_router(portfolio_router.router, prefix=f"{settings.api_prefix}/portfolio", tags=["portfolio"])
 app.include_router(write.router, prefix=f"{settings.api_prefix}/write", tags=["write"])
 app.include_router(attachments.router, prefix=f"{settings.api_prefix}/attachments", tags=["attachments"])
 app.include_router(profile.router, prefix=f"{settings.api_prefix}/profile", tags=["profile"])

@@ -20,6 +20,7 @@ const RecurringPage = lazy(() => import('./pages/sections/RecurringPage'))
 const AccountsPage = lazy(() =>
   import('./pages/sections/AccountsPage').then((m) => ({ default: m.AccountsPage })),
 )
+const PortfolioPage = lazy(() => import('./pages/sections/PortfolioPage').then((m) => ({ default: m.PortfolioPage })))
 const AdminBackupPage = lazy(() =>
   import('./pages/sections/AdminBackupPage').then((m) => ({ default: m.AdminBackupPage })),
 )
@@ -208,6 +209,7 @@ function AppRoutes() {
         />
         <Route path="recurring" element={<Suspense fallback={<RouteFallback />}><RecurringPage /></Suspense>} />
         <Route path="attachments" element={<Suspense fallback={<RouteFallback />}><AttachmentsPage /></Suspense>} />
+        <Route path="portfolio" element={<Suspense fallback={<RouteFallback />}><PortfolioPage /></Suspense>} />
         <Route
           path="calendar"
           element={

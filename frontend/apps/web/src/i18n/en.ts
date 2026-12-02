@@ -205,6 +205,7 @@ const en = {
   'nav.transactions': 'Transactions',
   'nav.calendar': 'Calendar',
   'nav.accounts': 'Accounts',
+  'nav.portfolio': 'A-share portfolio',
   'nav.categories': 'Categories',
   'nav.tags': 'Tags',
   'nav.budgets': 'Budgets',

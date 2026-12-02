@@ -10,6 +10,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -24,6 +25,46 @@ from .database import Base
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+class PortfolioFeeConfig(Base):
+    __tablename__ = "portfolio_fee_configs"
+    user_id = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    ledger_id = mapped_column(ForeignKey("ledgers.id", ondelete="CASCADE"), primary_key=True)
+    commission_rate = mapped_column(Numeric(12, 8), nullable=False, default="0.00015")
+    min_commission = mapped_column(Numeric(18, 2), nullable=False, default="5")
+    stamp_duty_rate = mapped_column(Numeric(12, 8), nullable=False, default="0.0005")
+    transfer_fee_rate = mapped_column(Numeric(12, 8), nullable=False, default="0.00001")
+    initial_cash = mapped_column(Numeric(20, 2), nullable=True)
+
+
+class PortfolioTrade(Base):
+    __tablename__ = "portfolio_trades"
+    id = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    user_id = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    ledger_id = mapped_column(ForeignKey("ledgers.id", ondelete="CASCADE"), nullable=False, index=True)
+    symbol = mapped_column(String(6), nullable=False)
+    name = mapped_column(String(128), nullable=False)
+    asset_type = mapped_column(String(8), nullable=False)
+    side = mapped_column(String(8), nullable=False)
+    price = mapped_column(Numeric(20, 4), nullable=False)
+    shares = mapped_column(Integer, nullable=False)
+    gross_amount = mapped_column(Numeric(20, 2), nullable=False)
+    commission = mapped_column(Numeric(20, 2), nullable=False)
+    stamp_duty = mapped_column(Numeric(20, 2), nullable=False)
+    transfer_fee = mapped_column(Numeric(20, 2), nullable=False)
+    total_fee = mapped_column(Numeric(20, 2), nullable=False)
+    net_amount = mapped_column(Numeric(20, 2), nullable=False)
+    traded_at = mapped_column(DateTime(timezone=True), nullable=False)
+    note = mapped_column(Text, nullable=False, default="")
+
+
+class PortfolioQuote(Base):
+    __tablename__ = "portfolio_quotes"
+    symbol = mapped_column(String(6), primary_key=True)
+    price = mapped_column(Numeric(20, 4), nullable=False)
+    previous_close = mapped_column(Numeric(20, 4), nullable=False)
+    updated_at = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class MCPWriteOperation(Base):
