@@ -93,7 +93,23 @@ RESOURCES: dict[str, tuple[type[UserCategoryProjection | UserAccountProjection |
 }
 
 
-def _write(db, ledger, user, bill, previous, parser, cursors, events, now):
+def _build_note(row, bill):
+    note = " · ".join(dict.fromkeys(
+        part.strip() for part in (bill.get("merchant"), bill.get("note")) if isinstance(part, str) and part.strip()
+    ))
+    if note:
+        return note[:200]
+    raw = ""
+    if isinstance(row, dict):
+        if "record" in row:
+            rec = row["record"]
+            raw = rec if isinstance(rec, str) else " ".join(f"{k}:{v}" for k, v in rec.items() if v)
+        else:
+            raw = row.get("content") or row.get("title") or ""
+    return " ".join(str(raw).split())[:80]
+
+
+def _write(db, ledger, user, bill, previous, parser, cursors, events, now, row=None):
     def resource(kind, name, parent=None):
         if not name:
             return None
@@ -148,7 +164,7 @@ def _write(db, ledger, user, bill, previous, parser, cursors, events, now):
     else:
         category = bill.get("subcategory") or bill["category"]
         parent = bill["category"] if bill.get("subcategory") and bill["category"] else None
-        note = " · ".join(dict.fromkeys(part for part in (bill["merchant"], bill.get("note")) if part))
+        note = _build_note(row, bill)
         fields.update(tx_type=bill["type"], amount=bill["amount"], happened_at=bill["happened_at"],
                       note=note, category_name=category, category_kind=bill["type"],
                       category_id=resource("category", category, parent))
@@ -216,8 +232,18 @@ def process(db, user, external, items, mode, preparsed=None):
             if matched and not previous:
                 receipt.tx_id = matched.tx_id
                 receipt.happened_at = matched.happened_at
+                if bill.get("merchant") and not matched.merchant:
+                    existing = db.get(ReadTxProjection, (ledger.id, matched.tx_id))
+                    rich_note = _build_note(row, bill)
+                    if existing and rich_note and rich_note != (existing.note or ""):
+                        old = [_projection_row_to_tx_dict(existing)]
+                        snapshot = update_transaction({"items": old}, existing.sync_id,
+                                                      _payload_with_actor({"note": rich_note}, user, ledger=ledger))
+                        _diff_entity_list(db, ledger, user, "bill-parser", now, old, [snapshot["items"][0]],
+                                          "transaction", cursors)
+                        matched.merchant = bill["merchant"]
             else:
-                tx = _write(db, ledger, user, bill, previous, parser, cursors, events, now)
+                tx = _write(db, ledger, user, bill, previous, parser, cursors, events, now, row=row)
                 if previous:
                     db.execute(update(Receipt).where(
                         Receipt.user_id == user_id, Receipt.ledger_id == ledger_id,

@@ -34,6 +34,7 @@ def event(key="one", content="你已成功付款28.50元", package=ALIPAY, at="2
 def api(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEXHOST_CLI_PATH", "mock-local-tags")
     monkeypatch.setenv("BILL_PARSER_RECORDS_DIR", str(tmp_path / "local-records"))
+    monkeypatch.setenv("BILL_INGEST_COALESCE_SECONDS", "0")
     replies = {}
     real_run = subprocess.run
 
@@ -155,7 +156,7 @@ def test_phone_receives_committed_bill_and_can_pull_it(api):
         result = response.json()
         assert result["accepted"] == 1
         tx = result["results"][0]["transaction"]
-        assert tx["amount"] == 28.5 and tx["account"] == "支付宝"
+        assert tx["amount"] == 28.5 and tx["account"] == "我的钱包"
         frame = socket.receive_json()
         assert frame["type"] == "sync_change" and frame["ledgerId"] == "home"
         changes = client.get("/api/v1/sync/pull", params={"device_id": auth["device_id"]}).json()["changes"]
@@ -213,11 +214,11 @@ def test_deferred_order_and_actual_charge_keep_id_and_order_date(api, host):
     assert original["tags"] == ["先用后付", "待扣款"] and original["amount"] == 59.9
     updated = post([charge]).json()["results"][0]
     assert updated["status"] == "recorded" and updated["transaction"]["id"] == original["id"]
-    assert updated["transaction"]["tags"] == ["先用后付"] and updated["transaction"]["account"] == "招商银行"
+    assert updated["transaction"]["tags"] == ["先用后付"] and updated["transaction"]["account"] == "我的钱包"
     assert post([charge]).json()["results"][0]["status"] == "duplicate"
     with sessions() as db:
         tx, = db.scalars(select(ReadTxProjection)).all()
-        assert tx.account_name == "招商银行" and tx.tags_csv == "先用后付" and tx.happened_at.day == 1
+        assert tx.account_name == "我的钱包" and tx.tags_csv == "先用后付" and tx.happened_at.day == 1
     assert host == []
 
 
@@ -262,13 +263,20 @@ def test_failed_model_batch_leaves_no_receipt_or_transaction(api, monkeypatch):
     assert post([event()]).json()["accepted"] == 1
 
 
-def test_settlement_uses_funding_account_named_in_alipay_notification(api):
+def test_settlement_maps_alipay_funding_account_to_wallet(api):
     *_, post = api
     pending = event("deferred", "淘宝0元下单，确认收货后扣款36元，商户：花店", TAOBAO)
     post([pending]).raise_for_status()
     pay = event("deducted", "先用后付扣款成功36元，商户：花店，扣款账户：招行", ALIPAY)
     tx = post([pay]).json()["results"][0]["transaction"]
-    assert tx["account"] == "招商银行" and tx["tags"] == ["先用后付"]
+    assert tx["account"] == "我的钱包" and tx["tags"] == ["先用后付"]
+
+
+def test_broker_transfer_notification_maps_to_securities(api):
+    *_, post = api
+    entry = event("securities", "银证转账：证券账户资金到账120元，付款方式：招商银行", BANK)
+    tx = post([entry]).json()["results"][0]["transaction"]
+    assert tx["account"] == "证券账户"
 
 
 def test_single_ai_bill_and_environment_override(api, host, monkeypatch):
@@ -298,3 +306,34 @@ def test_incomplete_model_result_is_retryable_and_does_not_partially_commit(api,
     with sessions() as db:
         assert db.scalar(select(ReadTxProjection)) is None
     assert post(rows).json()["accepted"] == 2
+
+
+def test_ingest_coalesces_burst_notifications_into_single_ai_call_and_backfills_note(api, host, monkeypatch):
+    _, sessions, _, post = api
+    monkeypatch.setenv("BILL_INGEST_COALESCE_SECONDS", "0.25")
+    cmb = event("cmb-burst", "您尾号1234账户消费11.40元，余额99.00元", BANK, "2026-12-03T09:11:02+08:00")
+    wechat = event("wx-burst", "商户：麦当劳\n支付11.40元，余额80.00元", WECHAT, "2026-12-03T09:11:03+08:00")
+
+    with ThreadPoolExecutor(2) as pool:
+        f1 = pool.submit(post, [cmb])
+        f2 = pool.submit(post, [wechat])
+        r1, r2 = f1.result(), f2.result()
+
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert len(host) == 1
+    assert {row["event_id"] for row in host[0]} == {"cmb-burst", "wx-burst"}
+    statuses = [r1.json()["results"][0]["status"], r2.json()["results"][0]["status"]]
+    assert sorted(statuses) == ["duplicate", "recorded"]
+    with sessions() as db:
+        rows = db.scalars(select(ReadTxProjection)).all()
+        assert len(rows) == 1
+        assert rows[0].note == "面馆"
+
+
+def test_note_falls_back_to_notification_text_when_merchant_empty(api):
+    _, sessions, _, post = api
+    response = post([event("plain-note", "你已成功付款28.50元", ALIPAY)])
+    assert response.status_code == 200, response.text
+    with sessions() as db:
+        tx = db.scalar(select(ReadTxProjection))
+        assert tx is not None and "28.50" in (tx.note or "")

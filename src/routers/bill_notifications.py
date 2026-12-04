@@ -1,3 +1,5 @@
+import asyncio
+import os
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -37,6 +39,26 @@ class BatchImport(BaseModel):
     items: list[str | dict[str, str | int | float | None]] = Field(min_length=1, max_length=5000)
 
 
+_COALESCE_LOCK_BY_LOOP: dict[int, tuple[asyncio.Lock, dict[tuple[int, str | None], list[tuple[list[dict], asyncio.Future]]]]] = {}
+
+
+def _coalesce_window() -> float:
+    try:
+        return max(0.0, float(os.getenv("BILL_INGEST_COALESCE_SECONDS", "5.0")))
+    except ValueError:
+        return 5.0
+
+
+def _loop_state():
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    state = _COALESCE_LOCK_BY_LOOP.get(key)
+    if state is None:
+        state = (asyncio.Lock(), {})
+        _COALESCE_LOCK_BY_LOOP[key] = state
+    return loop, state[0], state[1]
+
+
 async def _receive(request, db, user, external, items, mode):
     results, lid, external, cursor, now, events = await run_in_threadpool(process, db, user, external, items, mode)
     if cursor:
@@ -48,10 +70,61 @@ async def _receive(request, db, user, external, items, mode):
     return {"accepted": sum(r["status"] == "recorded" for r in results), "results": results}
 
 
+async def _receive_coalesced(request, db, user, external, rows):
+    window = _coalesce_window()
+    if window <= 0:
+        return await _receive(request, db, user, external, rows, "notifications")
+    loop, lock, pending = _loop_state()
+    bucket_key = (user.id, external)
+    future: asyncio.Future = loop.create_future()
+    is_leader = False
+    async with lock:
+        bucket = pending.get(bucket_key)
+        if bucket is None:
+            bucket = [(rows, future)]
+            pending[bucket_key] = bucket
+            is_leader = True
+        else:
+            bucket.append((rows, future))
+    if not is_leader:
+        return await future
+    try:
+        await asyncio.sleep(window)
+    except BaseException as exc:
+        async with lock:
+            entries = pending.pop(bucket_key, bucket)
+        for _, waiter in entries[1:]:
+            if not waiter.done():
+                waiter.set_exception(exc)
+        raise
+    async with lock:
+        entries = pending.pop(bucket_key, bucket)
+    merged = [row for req_rows, _ in entries for row in req_rows]
+    try:
+        combined = await _receive(request, db, user, external, merged, "notifications")
+    except BaseException as exc:
+        for _, waiter in entries[1:]:
+            if not waiter.done():
+                waiter.set_exception(exc)
+        raise
+    all_results = combined["results"]
+    offset = 0
+    leader_response = None
+    for index, (req_rows, waiter) in enumerate(entries):
+        part = all_results[offset:offset + len(req_rows)]
+        offset += len(req_rows)
+        response = {"accepted": sum(r["status"] == "recorded" for r in part), "results": part}
+        if index == 0:
+            leader_response = response
+        elif not waiter.done():
+            waiter.set_result(response)
+    return leader_response
+
+
 @router.post("/ingest")
 async def ingest(body: Ingest, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     rows = [item.model_dump(mode="json") for item in body.items]
-    return await _receive(request, db, user, body.ledger_id, rows, "notifications")
+    return await _receive_coalesced(request, db, user, body.ledger_id, rows)
 
 
 @router.post("/batch-import")
