@@ -23,7 +23,8 @@ export const fetchPortfolio = (token: string, ledger: string) => authedGet<Portf
 export const fetchPortfolioTrades = (token: string, ledger: string) => authedGet<PortfolioTrade[]>(path('trades', ledger), token)
 export const refreshPortfolioQuotes = (token: string, ledger: string) => authedPost<{ updated: string[]; stale: string[]; failed: string[] }>(path('refresh-quotes', ledger), token, {})
 export const savePortfolioConfig = (token: string, ledger: string, config: FeeConfig) => authedPut<FeeConfig>(path('fee-config', ledger), token, config)
-export const saveTrades = (token: string, ledger: string, trades: PortfolioTrade[]) => authedPost(path('trades', ledger), token, { trades })
+export const saveTrades = (token: string, ledger: string, trades: PortfolioTrade[], operationId?: string) =>
+  authedPost(path('trades', ledger), token, { trades, operation_id: operationId })
 export const deletePortfolioTrade = (token: string, ledger: string, id: string) => authedDelete(path(`trades/${encodeURIComponent(id)}`, ledger), token)
 export async function parsePortfolioScreenshot(token: string, ledger: string, file: Blob): Promise<{ trades: PortfolioTrade[] }> {
   const form = new FormData()

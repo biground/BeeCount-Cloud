@@ -94,7 +94,8 @@ async def parse(request: Request, file: UploadFile | None = File(default=None),
     results, lid, external, cursor, now, events = await run_in_threadpool(process, db, user, external, items, "screenshot", drafts)
     if cursor:
         if events:
-            await _broadcast_shared_resource_events(request=request, db=db, owner_user_id=db.get(Ledger, lid).user_id, events=events)
+            await _broadcast_shared_resource_events(ws_manager=request.app.state.ws_manager, db=db,
+                                                    owner_user_id=db.get(Ledger, lid).user_id, events=events)
         await broadcast_to_ledger(db=db, ws_manager=request.app.state.ws_manager, ledger_id=lid, payload={
             "type": "sync_change", "ledgerId": external, "serverCursor": cursor, "serverTimestamp": now.isoformat(),
         })

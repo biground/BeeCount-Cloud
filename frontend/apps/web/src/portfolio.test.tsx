@@ -31,8 +31,10 @@ describe('A-share portfolio', () => {
     vi.stubGlobal('fetch', fetchMock)
     await fetchPortfolio('token', 'a + b')
     expect(new URL(String(fetchMock.mock.calls[0][0]), 'http://localhost').searchParams.get('ledger_id')).toBe('a + b')
-    await saveTrades('token', 'a + b', [{ symbol: '600519', name: '贵州茅台', asset_type: 'stock', side: 'buy', price: '10', shares: 100, traded_at: '2026-06-01T10:00:00+08:00' }])
-    expect(JSON.parse(fetchMock.mock.calls[1][1].body).trades).toHaveLength(1)
+    await saveTrades('token', 'a + b', [{ symbol: '600519', name: '贵州茅台', asset_type: 'stock', side: 'buy', price: '10', shares: 100, traded_at: '2026-06-01T10:00:00+08:00' }], 'trade-submit')
+    const body = JSON.parse(fetchMock.mock.calls[1][1].body)
+    expect(body.trades).toHaveLength(1)
+    expect(body.operation_id).toBe('trade-submit')
   })
   it('uploads pasted images as multipart previews without recording them', async () => {
     const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({trades: []}), { status: 200 }))

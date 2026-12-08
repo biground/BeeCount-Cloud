@@ -2,14 +2,12 @@
 import json
 import os
 import re
-import subprocess
-import tempfile
-import time
 import unicodedata
+from concurrent.futures import Future
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Literal
-from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.exc import IntegrityError
@@ -19,10 +17,13 @@ from ..database import get_db
 from ..deps import get_current_user, require_any_scopes
 from ..models import HealthDiagnosisCache, User
 from ..security import SCOPE_APP_WRITE, SCOPE_WEB_READ
+from ..services.bill_notifications import parser_module
 from ..services.health_diagnosis import calculate, period_range
 from .read._shared import _require_ledger
 
 router = APIRouter()
+_flights: dict[tuple[str, str, str, int], Future] = {}
+_flights_lock = Lock()
 NUMBERS = re.compile(r"[A-Za-z零〇一二三四五六七八九十百千万亿两半倍%％]|翻番")
 
 
@@ -68,41 +69,11 @@ def _model_analysis(data):
         "不要调用工具、访问文件或提问。客观数字由系统另外展示。\n"
         + json.dumps(data, ensure_ascii=False)
     )
-    deadline = time.monotonic() + 45
-
-    def run(*args):
-        result = subprocess.run([cli, *args, "--format", "compact"], capture_output=True,
-                                encoding="utf-8", timeout=max(1, deadline - time.monotonic()))
-        if result.returncode:
-            raise ValueError("codexhost failed")
-        return json.loads(result.stdout)
-
-    thread = None
-    finished = False
     try:
-        with tempfile.TemporaryDirectory(prefix="beecount-health-") as directory:
-            task = Path(directory) / "task.txt"
-            task.write_text(prompt, encoding="utf-8")
-            started = run("delegate", "start", "--harness", os.getenv("BILL_PARSER_HARNESS", "antigravity"),
-                          "--model", os.getenv("BILL_PARSER_MODEL", "gemini-4-neon"),
-                          "--thinking", os.getenv("BILL_PARSER_THINKING", "medium"),
-                          "--cwd", str(Path(__file__).resolve().parents[2]), "--task-file", str(task),
-                          "--task-name", "消费健康诊断", "--request-id", str(uuid4()))
-        thread = started["thread"]
-        while time.monotonic() < deadline:
-            wait_ms = max(1, min(30000, int((deadline - time.monotonic()) * 1000)))
-            state = run("thread", "wait", thread, "--timeout-ms", str(wait_ms))
-            if state.get("pendingQuestions"):
-                raise ValueError("model requested input")
-            if not state.get("timedOut"):
-                break
-        if state.get("status") != "completed":
-            raise ValueError("model did not complete")
-        finished = True
-        reply = run("thread", "read", thread)
-        if reply.get("status") != "completed":
-            raise ValueError("model result unavailable")
-        raw = reply["result"]["text"].strip()
+        parser = parser_module()
+        raw = parser.BillParser()._delegate(
+            prompt, None, timeout=45, task_name="消费健康诊断", cwd=Path(__file__).resolve().parents[2],
+        ).strip()
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE)
         result = json.loads(raw)
         summary, suggestions = result["summary"], result["suggestions"]
@@ -114,13 +85,7 @@ def _model_analysis(data):
         if NUMBERS.search(prose) or any(unicodedata.numeric(char, None) is not None for char in prose):
             raise ValueError("numeric model result")
         return {"source": "ai", "summary": summary.strip(), "suggestions": [s.strip() for s in suggestions]}
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, UnboundLocalError):
-        if thread and not finished:
-            try:
-                subprocess.run([cli, "thread", "cancel", thread, "--format", "compact"],
-                               capture_output=True, encoding="utf-8", timeout=3)
-            except (OSError, subprocess.SubprocessError):
-                pass
+    except (HTTPException, RuntimeError, ValueError, KeyError, TypeError):
         return None
 
 
@@ -147,20 +112,47 @@ def health_diagnosis(
     cached = db.get(HealthDiagnosisCache, key)
     if cached is not None and not refresh:
         return cached.result
-    data = calculate(db, ledger, period, anchor, tz_offset_minutes)
-    data["analysis"] = _model_analysis(data) or _rule_analysis(data)
-    data["analysis"]["facts"] = _facts(data)
-    data["generated_at"] = datetime.now(timezone.utc).isoformat()
+    with _flights_lock:
+        flight = _flights.get(key)
+        if flight is None:
+            flight = _flights[key] = Future()
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        db.rollback()
+        return flight.result()
+    try:
+        data = calculate(db, ledger, period, anchor, tz_offset_minutes)
+        db.rollback()
+        data["analysis"] = _model_analysis(data) or _rule_analysis(data)
+        data["analysis"]["facts"] = _facts(data)
+        data["generated_at"] = datetime.now(timezone.utc).isoformat()
+        result = _save(db, key, data, refresh)
+        flight.set_result(result)
+        return result
+    except Exception as exc:
+        flight.set_exception(exc)
+        raise
+    finally:
+        with _flights_lock:
+            del _flights[key]
+
+
+def _save(db, key, data, refresh):
+    cached = db.get(HealthDiagnosisCache, key)
+    if cached is not None and not refresh:
+        return cached.result
     if cached is None:
-        cached = HealthDiagnosisCache(ledger_id=ledger.id, period=period, period_start=start.isoformat(),
-                                      tz_offset_minutes=tz_offset_minutes, result=data)
-        db.add(cached)
+        ledger_id, period, start, offset = key
+        db.add(HealthDiagnosisCache(ledger_id=ledger_id, period=period, period_start=start,
+                                    tz_offset_minutes=offset, result=data))
     else:
         cached.result = data
         cached.generated_at = datetime.now(timezone.utc)
     try:
         db.commit()
-    except IntegrityError:  # Two requests populated the same period concurrently.
+    except IntegrityError:  # Separate workers may have populated the same cache entry.
         db.rollback()
         cached = db.get(HealthDiagnosisCache, key)
         if cached is None:

@@ -1,13 +1,17 @@
 """Apply parsed bills through Cloud's existing projection and sync writers."""
 import importlib.util
+import json
+import logging
 import os
+import traceback
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 
 from fastapi import HTTPException
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 
 from ..concurrency import lock_ledger_for_materialize
 from ..ledger_access import ROLE_OWNER, WRITABLE_ROLES, list_accessible_ledgers
@@ -16,6 +20,7 @@ from ..models import (
 )
 from ..models import (
     ReadTxProjection,
+    SyncChange,
     User,
     UserAccountProjection,
     UserCategoryProjection,
@@ -36,15 +41,27 @@ from ..snapshot_mutator import (
     update_transaction,
 )
 
+logger = logging.getLogger(__name__)
+_parser_lock = Lock()
+_live_tx = and_(ReadTxProjection.ledger_id == Receipt.ledger_id, ReadTxProjection.sync_id == Receipt.tx_id)
+
+
+def parser_module():
+    with _parser_lock:
+        return _load_parser()
+
 
 @lru_cache
-def parser_module():
+def _load_parser():
     root = Path(os.environ.get("BILL_PARSER_WORKSPACE", Path(__file__).resolve().parents[3] / "bill-parser-workspace"))
     spec = importlib.util.spec_from_file_location("beecount_bill_parser", root / "bill_parser.py")
     if spec is None or spec.loader is None or not (root / "bill_parser.py").is_file():
         raise HTTPException(503, "Bill parser workspace unavailable")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except (OSError, ImportError) as exc:
+        raise HTTPException(503, "Bill parser workspace unavailable") from exc
     return module
 
 
@@ -58,9 +75,15 @@ def target_ledger(db, user_id, external):
     raise HTTPException(409, "Create or sync a personal ledger, or specify ledger_id")
 
 
-def _known_ids(db, user_id, ledger_id, keys):
-    return set(db.scalars(select(Receipt.event_id).where(
-        Receipt.user_id == user_id, Receipt.ledger_id == ledger_id, Receipt.event_id.in_(keys))))
+def _receipts(user_id, ledger_id, keys):
+    return select(Receipt).where(Receipt.user_id == user_id, Receipt.ledger_id == ledger_id, Receipt.event_id.in_(keys))
+
+
+def _known_ids(db, user_id, ledger_id, keys, *, reimport=False):
+    query = _receipts(user_id, ledger_id, keys).with_only_columns(Receipt.event_id)
+    if reimport:
+        query = query.outerjoin(ReadTxProjection, _live_tx).where(or_(Receipt.tx_id.is_(None), ReadTxProjection.sync_id.is_not(None)))
+    return set(db.scalars(query))
 
 
 def known_tags(db, ledger):
@@ -73,9 +96,13 @@ def _match(db, receipt, parser):
     settlement = timedelta(days=parser.deferred["settlement_days"])
     nearby = Receipt.happened_at.between(receipt.happened_at - window, receipt.happened_at + window)
     open_orders = Receipt.pending.is_(True) & Receipt.happened_at.between(receipt.happened_at - settlement, receipt.happened_at)
-    candidates = db.scalars(select(Receipt).where(
+    exact = Receipt.order_ref == receipt.order_ref if receipt.order_ref else False
+    candidates = db.scalars(select(Receipt).join(ReadTxProjection, _live_tx).where(
         Receipt.user_id == receipt.user_id, Receipt.ledger_id == receipt.ledger_id,
-        Receipt.amount_cents == receipt.amount_cents, Receipt.tx_type == receipt.tx_type, or_(nearby, open_orders)))
+        Receipt.amount_cents == receipt.amount_cents, Receipt.tx_type == receipt.tx_type,
+        ReadTxProjection.tx_type == receipt.tx_type,
+        func.coalesce(ReadTxProjection.currency_code, parser.ledger_currency) == receipt.currency,
+        or_(nearby, open_orders, exact)))
     matched, settle = parser.match(receipt, candidates)
     if not settle:
         return matched, None
@@ -164,24 +191,72 @@ def _write(db, ledger, user, bill, previous, parser, cursors, events, now, row=N
     else:
         category = bill.get("subcategory") or bill["category"]
         parent = bill["category"] if bill.get("subcategory") and bill["category"] else None
+        preferred = row.get("preferred_category_id") if row else None
+        chosen = db.get(UserCategoryProjection, (ledger.user_id, preferred)) if preferred else None
+        if chosen and chosen.kind == bill["type"] and chosen.name:
+            category, category_id = chosen.name, chosen.sync_id
+        else:
+            category_id = resource("category", category, parent)
         note = _build_note(row, bill)
         fields.update(tx_type=bill["type"], amount=bill["amount"], happened_at=bill["happened_at"],
                       note=note, category_name=category, category_kind=bill["type"],
-                      category_id=resource("category", category, parent))
+                      category_id=category_id)
         if bill.get("currency"):
             fields["currency_code"] = bill["currency"]
         old = []
         snapshot, sid = create_transaction({}, _payload_with_actor(fields, user, ledger=ledger))
     item = snapshot["items"][0]
     _diff_entity_list(db, ledger, user, "bill-parser", now, old, [item], "transaction", cursors)
-    return {"id": sid, "amount": item["amount"], "type": item["type"], "account": item.get("accountName", ""),
-            "category": item.get("categoryName", ""), "merchant": bill["merchant"], "tags": tags}
+    result = {"id": sid, "amount": item["amount"], "type": item["type"], "account": item.get("accountName", ""),
+              "category": item.get("categoryName", ""), "merchant": bill["merchant"], "tags": tags}
+    if not previous and chosen and chosen.kind == bill["type"] and chosen.name:
+        result["preferred_category_id"] = chosen.sync_id
+    return result
 
 
-def process(db, user, external, items, mode, preparsed=None):
+def _memory(db, module, user_id, ledger):
+    category = UserCategoryProjection
+    tx = ReadTxProjection
+    history = db.execute(select(tx.tx_type, func.coalesce(Receipt.merchant, tx.note),
+                                func.coalesce(category.parent_name, tx.category_name), tx.sync_id)
+                         .select_from(tx)
+                         .outerjoin(Receipt, and_(_live_tx, Receipt.user_id == user_id, Receipt.merchant != ""))
+                         .outerjoin(category, and_(category.user_id == ledger.user_id, category.sync_id == tx.category_sync_id))
+                         .where(tx.ledger_id == ledger.id, tx.category_name.is_not(None),
+                                or_(tx.created_by_user_id == user_id,
+                                    and_(tx.created_by_user_id.is_(None), tx.user_id == user_id)))
+                         .distinct())
+    return module.category_memory((kind, merchant, name) for kind, merchant, name, _ in history)
+
+
+def receipt_result(receipt):
+    if receipt.result_json is not None:
+        return receipt.result_json.copy()
+    return {"event_id": receipt.event_id, "status": "queued" if receipt.queued_payload is not None else "duplicate"}
+
+
+def log_ingest_failure(exc, *, request_id=None):
+    stack = []
+    cause = exc
+    while cause is not None:
+        error = {"type": type(cause).__name__, "frames": [
+            f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
+            for frame in traceback.extract_tb(cause.__traceback__)
+        ]}
+        if isinstance(upstream_status := getattr(cause, "upstream_status", None), int):
+            error["upstream_status"] = upstream_status
+        stack.append(error)
+        cause = cause.__cause__
+    logger.error("%s", json.dumps({"event": "bill_ingest_failed", "request_id": request_id,
+                                  "status": getattr(exc, "status_code", 500), "stack": stack}))
+
+
+def process(db, user, external, items, mode, preparsed=None, *, accept_async=False, queued_ledger_id=None):
     module = parser_module()
     ledger = target_ledger(db, user.id, external)
-    parser = module.BillParser(ledger.currency, known_tags(db, ledger), auto_tags=True)
+    consume = queued_ledger_id is not None
+    if consume and ledger.id != queued_ledger_id:
+        raise HTTPException(403, "Queued ledger no longer accessible")
     external, ledger_id, user_id = ledger.external_id, ledger.id, user.id
     try:
         rows = module.import_rows(items)
@@ -190,11 +265,24 @@ def process(db, user, external, items, mode, preparsed=None):
     if any(not isinstance(r["event_id"], str) or not 0 < len(r["event_id"]) <= 128 for r in rows):
         raise HTTPException(422, "Invalid event_id")
     keys = [row["event_id"] for row in rows]
-    known = _known_ids(db, user_id, ledger_id, keys)
-    db.rollback()  # Release the connection before waiting for Neon.
+    reimport = preparsed is not None and mode == "import"
+    known = set() if consume else _known_ids(db, user_id, ledger_id, keys, reimport=reimport)
+    category = UserCategoryProjection
+    ids = {row["preferred_category_id"] for row in rows if row.get("preferred_category_id")}
+    preferences = {(sid, kind): name for sid, kind, name in db.execute(select(category.sync_id, category.kind, category.name)
+                   .where(category.user_id == ledger.user_id, category.sync_id.in_(ids)))} if ids else {}
+    history = _memory(db, module, user_id, ledger) if mode == "notifications" and any(
+        row["event_id"] not in known and module.MERCHANT.search(module.row_text(row)) for row in rows
+    ) else None
+    try:
+        parser = module.BillParser(ledger.currency, known_tags(db, ledger), auto_tags=True,
+                                   memory=history, category_preferences=preferences)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(503, "Bill parser configuration unavailable") from exc
+    db.rollback()  # Release the connection before the model waits.
     try:
         parsed = (preparsed if preparsed is not None else
-                  parser.parse([row for row in rows if row["event_id"] not in known], mode))
+                  parser.parse([row for row in rows if row["event_id"] not in known], mode, local_only=accept_async))
     except module.ParseError as exc:
         raise HTTPException(503, str(exc)) from exc
     except ValueError as exc:
@@ -205,8 +293,10 @@ def process(db, user, external, items, mode, preparsed=None):
             drafts.setdefault(draft["event_id"], draft)
     lock_ledger_for_materialize(db, ledger_id)
     ledger = target_ledger(db, user_id, external)
+    if ledger.id != ledger_id:
+        raise HTTPException(409, "Target ledger changed during parsing")
     parser.known_tags = known_tags(db, ledger)
-    known = _known_ids(db, user_id, ledger_id, keys)
+    existing_receipts = {receipt.event_id: receipt for receipt in db.scalars(_receipts(user_id, ledger_id, keys))}
     cursors: list[int] = []
     events: list[dict] = []
     now = datetime.now(timezone.utc)
@@ -216,15 +306,36 @@ def process(db, user, external, items, mode, preparsed=None):
         draft = drafts.get(keys[index], {}).get("transaction")
         return module.timestamp(draft["happened_at"]) if draft else now
 
+    seen = set()
     for index in sorted(range(len(rows)), key=by_time):
         row, key, result = rows[index], keys[index], results[index]
-        if key in known:
+        if key in seen:
             continue
-        known.add(key)
+        seen.add(key)
+        receipt = existing_receipts.get(key)
+        if consume:
+            if receipt is None or receipt.queued_payload is None or receipt.result_json is not None:
+                continue
+        elif receipt is not None:
+            if not (reimport and receipt.tx_id and db.get(ReadTxProjection, (ledger_id, receipt.tx_id)) is None):
+                if accept_async:
+                    results[index] = receipt_result(receipt)
+                continue
+        if key not in drafts:
+            continue  # A previously acknowledged file row was deleted during preview; a new preview can reimport it.
         draft = drafts[key]
+        receipt = receipt or Receipt(user_id=user_id, ledger_id=ledger.id, event_id=key)
+        if draft["status"] == "queued":
+            receipt.queued_payload = row
+            receipt.retry_at = now
+            result["status"] = "queued"
+            db.add(receipt)
+            continue
         bill = draft.get("transaction")
-        facts = parser.facts(row, bill) if bill else {}
-        receipt = Receipt(user_id=user_id, ledger_id=ledger.id, event_id=key, **facts)
+        if bill:
+            for name, value in parser.facts(row, bill).items():
+                setattr(receipt, name, value)
+        receipt.tx_id = None
         if bill is None:
             result["status"] = "ignored"
         else:
@@ -235,7 +346,9 @@ def process(db, user, external, items, mode, preparsed=None):
                 if bill.get("merchant") and not matched.merchant:
                     existing = db.get(ReadTxProjection, (ledger.id, matched.tx_id))
                     rich_note = _build_note(row, bill)
-                    if existing and rich_note and rich_note != (existing.note or ""):
+                    last_change = db.get(SyncChange, existing.source_change_id) if existing else None
+                    if (last_change and last_change.updated_by_device_id == "bill-parser"
+                            and rich_note and rich_note != (existing.note or "")):
                         old = [_projection_row_to_tx_dict(existing)]
                         snapshot = update_transaction({"items": old}, existing.sync_id,
                                                       _payload_with_actor({"note": rich_note}, user, ledger=ledger))
@@ -249,7 +362,13 @@ def process(db, user, external, items, mode, preparsed=None):
                         Receipt.user_id == user_id, Receipt.ledger_id == ledger_id,
                         Receipt.tx_id == tx["id"], Receipt.pending.is_(True)).values(pending=False))
                 result.update(status="recorded", transaction=tx)
+                if preferred := tx.pop("preferred_category_id", None):
+                    result["preferred_category_id"] = preferred
                 receipt.tx_id = tx["id"]
+        if accept_async or consume:
+            receipt.result_json = result
+            receipt.queued_payload = None
+            receipt.retry_at = None
         db.add(receipt)
         db.flush()
     db.commit()

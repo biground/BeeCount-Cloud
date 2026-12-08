@@ -36,6 +36,7 @@ from ...concurrency import lock_ledger_for_materialize, lock_pg_sync_stream
 from ...config import get_settings
 from ...database import get_db
 from ...deps import get_current_user, require_any_scopes, require_scopes
+from ...websocket_manager import WSConnectionManager
 from ...ledger_access import (
     ROLE_EDITOR,
     ROLE_OWNER,
@@ -1076,7 +1077,7 @@ async def _commit_write(
     # 变更永远拉不到 — 必须靠这条 WS 事件主动推。mobile push 路径早有此逻辑。
     if user_global_events:
         await _broadcast_shared_resource_events(
-            request=request,
+            ws_manager=request.app.state.ws_manager,
             db=db,
             owner_user_id=current_user.id,
             events=user_global_events,
@@ -1124,7 +1125,7 @@ def _diff_user_global_for_shared_resource(
 
 async def _broadcast_shared_resource_events(
     *,
-    request: Request,
+    ws_manager: WSConnectionManager,
     db: Session,
     owner_user_id: str,
     events: list[dict[str, Any]],
@@ -1135,7 +1136,6 @@ async def _broadcast_shared_resource_events(
     from sqlalchemy import func as _func
     from ...ledger_access import list_ledger_members
 
-    ws_manager = request.app.state.ws_manager
     rows = db.execute(
         select(_L.id, _L.external_id)
         .join(_LM, _LM.ledger_id == _L.id)
@@ -1154,7 +1154,7 @@ async def _broadcast_shared_resource_events(
                     "resourceType": ev["resource_type"],
                     "action": ev["action"],
                     "payload": {**ev["payload"], "syncId": ev["sync_id"]},
-                }, shared_owner_id=owner_user_id)
+                }, shared_owner_id=owner_user_id, db=db)
 
 
 def _prepare_write(

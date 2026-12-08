@@ -6,9 +6,10 @@ from collections.abc import Iterable
 
 from fastapi import WebSocket
 from sqlalchemy.engine import URL
+from sqlalchemy.orm import Session
 
 from .metrics import metrics
-from .ws_relay import PAGE_SIZE, WebSocketRelay
+from .ws_relay import PAGE_SIZE, WebSocketRelay, shared_frame
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +21,7 @@ class WSConnectionManager:
         self._listener: asyncio.Task | None = None
         self._wake: asyncio.Event | None = None
         self._subscribe = asyncio.Lock()
+        self._shared_send = asyncio.Lock()
 
     def start(self, url: URL) -> None:
         # An in-memory SQLite database belongs to a single process.
@@ -65,7 +67,7 @@ class WSConnectionManager:
         metrics.set_gauge("beecount_online_ws_users", float(len(self._connections)))
 
     async def broadcast_to_user(
-        self, user_id: str, payload: dict, *, shared_owner_id: str | None = None
+        self, user_id: str, payload: dict, *, shared_owner_id: str | None = None, db: Session | None = None,
     ) -> None:
         message = json.dumps(payload, ensure_ascii=False, default=str)
         if self._relay is not None and self._wake is not None:
@@ -77,6 +79,11 @@ class WSConnectionManager:
                 # The business transaction has already committed. A relay outage
                 # should not turn it into an apparent failed write for the caller.
                 logger.exception("ws.relay.publish_failed")
+        if shared_owner_id is not None and db is not None and self._relay is None:
+            async with self._shared_send:
+                if user_id in self._connections and (current := shared_frame(db, user_id, shared_owner_id, payload)):
+                    await self._send_local(user_id, json.dumps(current, ensure_ascii=False, default=str))
+            return
         if shared_owner_id is not None:
             # A delayed incremental body can be stale. Existing clients reconcile
             # their shared-resource snapshot when the connection is re-established.

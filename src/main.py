@@ -1,4 +1,7 @@
+import argparse
+import asyncio
 import logging
+import os
 from pathlib import Path
 
 # !!! 顺序关键 !!!
@@ -94,13 +97,30 @@ app.state.ws_manager = WSConnectionManager()
 
 @app.on_event("startup")
 async def start_ws_relay() -> None:
-    app.state.ws_manager.start(engine.url)
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--workers", type=int, default=os.getenv("WEB_CONCURRENCY", "1"))
+    args, _ = parser.parse_known_args()
+    if args.workers > 1:
+        app.state.ws_manager.start(engine.url)
 
 
 @app.on_event("shutdown")
 async def stop_ws_relay() -> None:
     await app.state.ws_manager.stop()
 
+
+@app.on_event("startup")
+async def start_bill_ingest() -> None:
+    app.state.bill_ingest_wake = asyncio.Event()
+    app.state.bill_ingest_stopping = False
+    app.state.bill_ingest_task = asyncio.create_task(bill_notifications.consume_pending(app))
+
+
+@app.on_event("shutdown")
+async def stop_bill_ingest() -> None:
+    app.state.bill_ingest_stopping = True
+    app.state.bill_ingest_wake.set()
+    await app.state.bill_ingest_task
 
 
 @app.on_event("startup")

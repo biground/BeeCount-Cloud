@@ -114,4 +114,4 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
      || curl -fsSL http://localhost:8080/ \
      || exit 1
 
-CMD ["sh", "-c", "alembic upgrade head && uvicorn server:app --host 0.0.0.0 --port 8080"]
+CMD ["sh", "-c", "alembic upgrade head && uvicorn server:app --host 0.0.0.0 --port 8080 --workers ${WEB_CONCURRENCY:-1}"]

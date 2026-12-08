@@ -30,6 +30,15 @@ def trade(client, headers, **values):
     return client.post('/api/v1/portfolio/trades?ledger_id=invest', headers=headers, json=body)
 
 
+def test_trade_operation_id_replays_original_and_rejects_changed_amount(portfolio):
+    client, _, headers = portfolio
+    first = trade(client, headers, operation_id='submit-1')
+    assert first.status_code == 200
+    assert trade(client, headers, operation_id='submit-1').json() == first.json()
+    assert trade(client, headers, operation_id='submit-1', price='11').status_code == 409
+    assert trade(client, headers, operation_id='submit-2').json()['id'] != first.json()['id']
+
+
 def test_fees_positions_and_isolation(portfolio, monkeypatch):
     client, _, headers = portfolio
     buy = trade(client, headers).json()
@@ -224,8 +233,15 @@ def test_migration_upgrade_and_downgrade(tmp_path, monkeypatch):
         command.upgrade(config, '0030_ashare_portfolio')
         engine = create_engine(f'sqlite:///{path.as_posix()}')
         assert {'portfolio_fee_configs', 'portfolio_trades', 'portfolio_quotes'} <= set(inspect(engine).get_table_names())
+        command.upgrade(config, 'head')
+        assert 'portfolio_trade_receipts' in inspect(engine).get_table_names()
+        assert {'queued_payload', 'result_json', 'retry_at', 'currency'} <= {
+            column['name'] for column in inspect(engine).get_columns('bill_notification_receipts')
+        }
+        assert 'request_hash' in {column['name'] for column in inspect(engine).get_columns('sync_operation_receipts')}
         command.downgrade(config, '0029_health_diagnosis_cache')
         assert 'portfolio_trades' not in inspect(engine).get_table_names()
+        assert 'portfolio_trade_receipts' not in inspect(engine).get_table_names()
         assert 'health_diagnosis_cache' in inspect(engine).get_table_names()
         engine.dispose()
     finally:

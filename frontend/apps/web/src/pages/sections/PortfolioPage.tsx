@@ -95,6 +95,7 @@ export function PortfolioPage() {
   const [preview, setPreview] = useState<PortfolioTrade[]>([])
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
+  const pendingTrades = useRef(new WeakMap<HTMLFormElement, { payload: string; id: string }>())
   const load = useCallback(async () => {
     if (!activeLedgerId) return
     const [summary, rows] = await Promise.all([fetchPortfolio(token, activeLedgerId), fetchPortfolioTrades(token, activeLedgerId)])
@@ -124,9 +125,23 @@ export function PortfolioPage() {
     return () => window.removeEventListener('paste', onPaste)
   }, [parse])
   if (!activeLedgerId) return <div className="card p-6">请先选择账本。</div>
-  const submit = (event: FormEvent, rows: PortfolioTrade[], done: () => void) => {
+  const submit = (event: FormEvent<HTMLFormElement>, rows: PortfolioTrade[], done: () => void) => {
     event.preventDefault()
-    void run(async () => { await saveTrades(token, activeLedgerId, rows.map(prepare)); if (activeLedgerRef.current !== activeLedgerId) return; done(); await load(); setMessage('已保存成交。') })
+    const form = event.currentTarget
+    void run(async () => {
+      const trades = rows.map(prepare)
+      const payload = JSON.stringify([activeLedgerId, trades])
+      let submission = pendingTrades.current.get(form)
+      if (submission?.payload !== payload) {
+        const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+        submission = { payload, id }
+        pendingTrades.current.set(form, submission)
+      }
+      await saveTrades(token, activeLedgerId, trades, submission.id)
+      pendingTrades.current.delete(form)
+      if (activeLedgerRef.current !== activeLedgerId) return
+      done(); await load(); setMessage('已保存成交。')
+    })
   }
   return <div className="mx-auto max-w-7xl space-y-4 pb-20">
     <div className="flex flex-wrap items-end justify-between gap-4 py-3">

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.encoders import jsonable_encoder
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -17,12 +18,12 @@ from ..concurrency import lock_ledger_for_materialize
 from ..database import get_db
 from ..deps import get_current_user, require_any_scopes
 from ..ledger_access import WRITABLE_ROLES
-from ..models import PortfolioFeeConfig, PortfolioQuote, PortfolioTrade, User
+from ..models import PortfolioFeeConfig, PortfolioQuote, PortfolioTrade, PortfolioTradeReceipt, User
 from ..security import SCOPE_APP_WRITE, SCOPE_WEB_READ, SCOPE_WEB_WRITE
 from ..services import portfolio as service
 from ..services.bill_notifications import parser_module
 from .read._shared import _require_ledger
-from .write._shared import _load_ledger_for_write
+from .write._shared import _hash_request, _load_ledger_for_write
 
 router = APIRouter()
 read_scope = Depends(require_any_scopes(SCOPE_APP_WRITE, SCOPE_WEB_READ))
@@ -68,8 +69,13 @@ class Trade(BaseModel):
         return self
 
 
+class TradeSubmission(Trade):
+    operation_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+
 class TradeBatch(BaseModel):
     trades: list[Trade] = Field(min_length=1, max_length=200)
+    operation_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 def ledger(db, user, external, write=False):
@@ -125,14 +131,26 @@ def list_trades(ledger_id: str, user: User = Depends(get_current_user), db: Sess
 
 
 @router.post('/trades', dependencies=[write_scope])
-def create_trades(body: Trade | TradeBatch, ledger_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def create_trades(body: TradeSubmission | TradeBatch, ledger_id: str,
+                  user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     lid = ledger(db, user, ledger_id, True).id
     lock_ledger_for_materialize(db, lid)
-    config = config_for(db, user, lid)
     inputs = body.trades if isinstance(body, TradeBatch) else [body]
+    if body.operation_id:
+        normalized = [{key: (format(value.normalize(), 'f') if isinstance(value, Decimal) else value)
+                       for key, value in trade.model_dump(exclude={'operation_id'}).items()} for trade in inputs]
+        for data, trade in zip(normalized, inputs, strict=True):
+            data['traded_at'] = trade.traded_at.astimezone(timezone.utc).isoformat()
+        request_hash = _hash_request('POST', '/portfolio/trades', {'trades': normalized, 'batch': isinstance(body, TradeBatch)})
+        receipt = db.get(PortfolioTradeReceipt, (user.id, lid, body.operation_id))
+        if receipt:
+            if receipt.request_hash != request_hash:
+                raise HTTPException(409, 'Operation ID reused with different payload')
+            return receipt.response_json
+    config = config_for(db, user, lid)
     rows = []
     for trade in inputs:
-        values = trade.model_dump(exclude={'gross_amount', 'commission', 'stamp_duty', 'transfer_fee', 'total_fee'})
+        values = trade.model_dump(exclude={'operation_id', 'gross_amount', 'commission', 'stamp_duty', 'transfer_fee', 'total_fee'})
         values['traded_at'] = trade.traded_at.astimezone(timezone.utc)
         if trade.total_fee is not None and any(v is None for v in (trade.commission, trade.stamp_duty, trade.transfer_fee)):
             values['note'] = (values['note'] + '；' if values['note'] else '') + '手续费总额为实际值，分项为模板估算'
@@ -142,8 +160,14 @@ def create_trades(body: Trade | TradeBatch, ledger_id: str, user: User = Depends
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     db.add_all(rows)
+    db.flush()
+    result = jsonable_encoder({'trades': [serialized(row) for row in rows]}
+                              if isinstance(body, TradeBatch) else serialized(rows[0]))
+    if body.operation_id:
+        db.add(PortfolioTradeReceipt(user_id=user.id, ledger_id=lid, operation_id=body.operation_id,
+                                     request_hash=request_hash, response_json=result))
     db.commit()
-    return {'trades': [serialized(row) for row in rows]} if isinstance(body, TradeBatch) else serialized(rows[0])
+    return result
 
 
 @router.delete('/trades/{trade_id}', dependencies=[write_scope])
@@ -210,6 +234,7 @@ async def screenshot(file: UploadFile = File(), ledger_id: str = Form(),
                      user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     lid = ledger(db, user, ledger_id, True).id
     cfg = config_for(db, user, lid)
+    db.rollback()
     payload = await file.read(10 * 1024 * 1024 + 1)
     if not payload or len(payload) > 10 * 1024 * 1024:
         raise HTTPException(400, '图片为空或超过 10 MB')

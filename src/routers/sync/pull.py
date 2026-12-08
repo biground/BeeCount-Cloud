@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from sqlalchemy import and_, or_
 
+from ...database import DEVICE_ACTIVITY_AFTER_CLOSE
+from ...models import DeviceSyncFailure
 from ...schemas import SyncAction
 from ...services.sync_health import observe_server_errors, record_recovery
 from ._shared import (
@@ -63,6 +65,7 @@ def pull_changes(
     db: Session = Depends(get_db),
 ) -> SyncPullResponse:
     metrics.inc("beecount_sync_pull_requests_total")
+    db.info.pop(DEVICE_ACTIVITY_AFTER_CLOSE, None)
     if restore_device_id is not None and device_id is not None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
                             detail="Supply only one device identifier")
@@ -80,17 +83,17 @@ def pull_changes(
         if not device:
             metrics.inc("beecount_sync_pull_failed_total")
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid device")
-        device.last_seen_at = datetime.now(timezone.utc)
-
-    sync_client_version_check(request, device, db)
+    new_version = sync_client_version_check(request, device, db, update_on_success=False)
 
     with observe_server_errors(db, device_id, "pull"):
-        return _pull_for_device(since, limit, device_id, current_user, db, restoring=restoring)
+        return _pull_for_device(since, limit, device, current_user, db, restoring=restoring, new_version=new_version)
 
 
 def _pull_for_device(
-    since: int, limit: int, device_id: str | None, current_user: User, db: Session, *, restoring: bool,
+    since: int, limit: int, device: Device | None, current_user: User, db: Session, *, restoring: bool,
+    new_version: str | None,
 ) -> SyncPullResponse:
+    device_id = device.id if device else None
     accessible = list_accessible_ledgers(db, user_id=current_user.id)
     ledger_ids = [lg.id for lg in accessible]
     # 无任何 ledger 的用户仍可能有 user-scope changes(场景理论上不存在,但
@@ -191,9 +194,15 @@ def _pull_for_device(
                         updated_at=now,
                     )
                 )
-    if device_id:
-        record_recovery(db, device_id, "pull")
-        db.commit()
+    if device:
+        active = bool(changes) or db.get(DeviceSyncFailure, (device.id, "pull")) is not None
+        if active:
+            device.last_seen_at = datetime.now(timezone.utc)
+            record_recovery(db, device.id, "pull")
+        if new_version:
+            device.app_version = new_version
+        if active or new_version:
+            db.commit()
 
     if changes:
         logger.info(

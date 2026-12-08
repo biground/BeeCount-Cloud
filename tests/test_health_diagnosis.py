@@ -2,6 +2,9 @@
 import json
 import math
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Lock
+from time import sleep
 from types import SimpleNamespace
 
 import pytest
@@ -131,6 +134,49 @@ def test_cache_refresh_and_codexhost_arguments(ledger, model):
     assert start[start.index("--model") + 1] == "gemini-4-neon"
     assert start[start.index("--thinking") + 1] == "medium"
     assert "--steer" not in start
+
+
+def test_diagnosis_and_bill_share_two_detached_codexhost_slots(monkeypatch, tmp_path):
+    from src.routers import health_diagnosis
+    from src.services.bill_notifications import parser_module
+
+    monkeypatch.setenv("CODEXHOST_CLI_PATH", "mock-host")
+    monkeypatch.setenv("CODEXHOST_THREAD_ID", "mock-parent")
+    monkeypatch.setenv("BILL_PARSER_PERSISTENT_THREAD", "0")
+    monkeypatch.setenv("BILL_PARSER_RECORDS_DIR", str(tmp_path))
+    barrier, lock = Barrier(3), Lock()
+    active = peak = 0
+    reply = json.dumps({"summary": "消费保持稳定", "suggestions": ["继续记录日常收支"]})
+
+    def run(argv, **kwargs):
+        nonlocal active, peak
+        assert "CODEXHOST_THREAD_ID" not in kwargs["env"]
+        command = argv[1:3]
+        if command == ["delegate", "start"]:
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            result = {"thread": argv[argv.index("--request-id") + 1]}
+        elif command == ["thread", "wait"]:
+            sleep(0.08)
+            result = {"status": "completed"}
+        else:
+            assert command == ["thread", "read"]
+            with lock:
+                active -= 1
+            result = {"status": "completed", "result": {"text": reply}}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(result), "")
+
+    def invoke(index):
+        barrier.wait(timeout=3)
+        if index == 0:
+            return health_diagnosis._model_analysis({"health_score": 70})["source"]
+        return parser_module().BillParser()._delegate("local bill test", 1)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with ThreadPoolExecutor(3) as pool:
+        assert list(pool.map(invoke, range(3))) == ["ai", reply, reply]
+    assert peak == 2
 
 
 def test_fallback_on_model_failure_or_invented_numbers(ledger, monkeypatch):

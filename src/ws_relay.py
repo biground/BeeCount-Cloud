@@ -16,6 +16,19 @@ MAX_FRAMES = 8192
 RETENTION = timedelta(minutes=5)
 
 
+def shared_frame(db: Session, user_id: str, owner_id: str, message: dict) -> dict | None:
+    member = db.scalar(
+        select(LedgerMember.user_id)
+        .join(Ledger, Ledger.id == LedgerMember.ledger_id)
+        .where(Ledger.user_id == owner_id, Ledger.external_id == message["ledgerId"], LedgerMember.user_id == user_id)
+    )
+    if member is None:
+        return None
+    resource_id = message["payload"]["syncId"]
+    current = merge_with_existing_user(db, message["resourceType"], owner_id, resource_id, {})
+    return {**message, "action": "upsert" if current else "delete", "payload": current or {"syncId": resource_id}}
+
+
 class WebSocketRelay:
     def __init__(self, url: URL) -> None:
         # A request may still own its business connection while broadcasting.
@@ -43,26 +56,10 @@ class WebSocketRelay:
                 # observe the same or a later committed projection.
                 if connection.dialect.name == "sqlite":
                     connection.exec_driver_sql("BEGIN IMMEDIATE")
-                message = json.loads(payload)
-                external_id = message["ledgerId"]
                 with Session(bind=connection) as reader:
-                    member = reader.scalar(
-                        select(LedgerMember.user_id)
-                        .join(Ledger, Ledger.id == LedgerMember.ledger_id)
-                        .where(
-                            Ledger.user_id == shared_owner_id,
-                            Ledger.external_id == external_id,
-                            LedgerMember.user_id == user_id,
-                        )
-                    )
-                    if not member:
-                        return
-                    resource_id = message["payload"]["syncId"]
-                    current = merge_with_existing_user(
-                        reader, message["resourceType"], shared_owner_id, resource_id, {}
-                    )
-                message["action"] = "upsert" if current else "delete"
-                message["payload"] = current or {"syncId": resource_id}
+                    message = shared_frame(reader, user_id, shared_owner_id, json.loads(payload))
+                if message is None:
+                    return
                 payload = json.dumps(message, ensure_ascii=False, default=str)
             result = connection.execute(
                 frame.insert(),

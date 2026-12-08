@@ -14,6 +14,7 @@ from ...recurring_handoff import check_mobile_push
 from ...schemas import SyncChangeOut, SyncPushItemResult
 from ...services.sync_health import observe_server_errors, record_failure, record_recovery
 from ...sync_applier import merge_with_existing, merge_with_existing_user
+from ..write._shared import _hash_request
 from ._shared import (
     INDIVIDUAL_ENTITY_TYPES,
     SCOPE_APP_WRITE,
@@ -245,6 +246,11 @@ async def _push_for_device(
         # change. Cap the incoming timestamp at (server_now + 5s); legitimate
         # small skew still passes, intentional-or-accidental future dates don't.
         raw_updated_at = _to_utc(change.updated_at)
+        request_hash = _hash_request("POST", "/sync/push", {
+            "payload": change.payload, "updated_at": raw_updated_at.isoformat(),
+            "changed_fields": sorted(set(change.changed_fields)) if change.changed_fields is not None else None,
+            "restore_after_change_id": change.restore_after_change_id,
+        }) if change.operation_id else None
         max_allowed = now + timedelta(seconds=5)
         incoming_updated_at = min(raw_updated_at, max_allowed)
 
@@ -281,6 +287,13 @@ async def _push_for_device(
                     or previous.ledger_id != (ledger.id if ledger else None) or previous.action != change.action):
                 rejected += 1
                 receipt.reason = "operation_identity_mismatch"
+                continue
+            if previous.request_hash is not None and previous.request_hash != request_hash:
+                rejected += 1
+                conflict_count += 1
+                receipt.status = "conflict"
+                receipt.reason = "operation_payload_mismatch"
+                receipt.change_id = previous.change_id
                 continue
             accepted += 1
             receipt.status = "accepted"
@@ -536,7 +549,7 @@ async def _push_for_device(
                 device_id=req.device_id, operation_id=change.operation_id,
                 change_id=row_change.change_id, ledger_id=ledger.id if ledger else None,
                 entity_type=change.entity_type, entity_sync_id=change.entity_sync_id,
-                action=change.action,
+                action=change.action, request_hash=request_hash,
             ))
             db.flush()
         accepted += 1
@@ -625,7 +638,7 @@ async def _push_for_device(
                         "resourceType": ev["resource_type"],
                         "action": ev["action"],
                         "payload": {**ev["payload"], "syncId": ev["sync_id"]},
-                    }, shared_owner_id=current_user.id)
+                    }, shared_owner_id=current_user.id, db=db)
 
     logger.info(
         "sync.push user=%s device=%s accepted=%d rejected=%d conflict=%d ledgers=%d user_global=%s",

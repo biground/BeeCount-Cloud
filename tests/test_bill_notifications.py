@@ -1,19 +1,22 @@
+import asyncio
 import json
 import os
 import subprocess
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event as sql_event, select
 from sqlalchemy.orm import sessionmaker
 from starlette.datastructures import State
 
 from src.database import Base, get_db
-from src.main import app
-from src.models import Ledger, LedgerMember, ReadTxProjection, User
+from src.main import app, start_bill_ingest, start_ws_relay, stop_bill_ingest
+from src.models import BillNotificationReceipt, DeviceSyncFailure, Ledger, LedgerMember, ReadTxProjection, User
+from src.routers import bill_notifications as ingest_router
 from src.routers import ws
 from src.websocket_manager import WSConnectionManager
 
@@ -34,7 +37,6 @@ def event(key="one", content="你已成功付款28.50元", package=ALIPAY, at="2
 def api(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEXHOST_CLI_PATH", "mock-local-tags")
     monkeypatch.setenv("BILL_PARSER_RECORDS_DIR", str(tmp_path / "local-records"))
-    monkeypatch.setenv("BILL_INGEST_COALESCE_SECONDS", "0")
     replies = {}
     real_run = subprocess.run
 
@@ -107,7 +109,7 @@ def host(monkeypatch, tmp_path):
     def run(argv, **kwargs):
         if argv[0] != "mock-bill-host":
             return real_run(argv, **kwargs)
-        assert kwargs.get("env", os.environ)["CODEXHOST_RUNTIME_TOKEN"] == "only-in-child-env"
+        assert "CODEXHOST_RUNTIME_TOKEN" not in kwargs["env"]
         if argv[1:3] == ["delegate", "start"]:
             options = dict(zip(argv[3::2], argv[4::2], strict=True))
             task_paths.append(Path(options["--task-file"]))
@@ -167,6 +169,139 @@ def test_phone_receives_committed_bill_and_can_pull_it(api):
     assert post([event()]).json()["results"][0]["status"] == "duplicate"
 
 
+def test_async_header_accepts_mixed_batch_before_model_and_replays_receipts(api, monkeypatch):
+    client, _, auth, _ = api
+    monkeypatch.setenv("CODEXHOST_CLI_PATH", "missing-bill-parser-test-executable")
+    at = datetime.now(timezone(timedelta(hours=8))).isoformat()
+    body = {"device_id": auth["device_id"], "items": [
+        event("local", "消费¥28.50，余额99.00元，商户：小李面馆", at=at),
+        event("long-tail", "晚餐账单见备注", at=at),
+    ]}
+    response = client.post(INGEST, headers={"X-Ingest-Async": "1"}, json=body)
+    assert response.status_code == 202
+    result = response.json()
+    assert [r["status"] for r in result["results"]] == ["recorded", "queued"]
+    assert result["last_recorded_at"] and result["today_expense"] == 28.5
+    assert client.get(f"{INGEST}/long-tail").json()["status"] == "queued"
+    replay = client.post(INGEST, headers={"X-Ingest-Async": "1"}, json=body)
+    assert replay.status_code == 202 and replay.json()["results"] == result["results"]
+
+
+def test_durable_work_is_processed_after_worker_restart_and_retries(api, host, monkeypatch):
+    client, sessions, auth, _ = api
+    body = {"device_id": auth["device_id"], "items": [event("async", "晚餐账单见备注")]}
+    response = client.post(INGEST, headers={"X-Ingest-Async": "1"}, json=body)
+    assert response.status_code == 202 and not host
+
+    with sessions() as worker:
+        job, _ = ingest_router._claim_next(worker)
+        assert job[1]["event_id"] == "async"
+        with monkeypatch.context() as patch:
+            patch.setenv("CODEXHOST_CLI_PATH", "missing-async-test-executable")
+            assert ingest_router._execute_job(worker, job) is None
+    assert client.get(f"{INGEST}/async").json()["status"] == "queued"
+    with sessions.begin() as worker:
+        row = worker.scalar(select(BillNotificationReceipt))
+        assert row.attempts == 1 and row.queued_payload["content"]
+        assert row.retry_at > datetime.now(timezone.utc).replace(tzinfo=None)
+        row.retry_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+
+    monkeypatch.setattr(ingest_router, "SessionLocal", sessions)
+    async def drain_after_start():
+        await start_bill_ingest()
+        try:
+            async with asyncio.timeout(5):
+                while True:
+                    with sessions() as worker:
+                        if worker.scalar(select(BillNotificationReceipt.retry_at)) is None:
+                            break
+                    await asyncio.sleep(0.01)
+        finally:
+            await stop_bill_ingest()
+
+    client.portal.call(drain_after_start)
+    receipt = client.get(f"{INGEST}/async").json()
+    assert receipt["status"] == "recorded" and receipt["transaction"]["amount"] == 9.9
+    assert len(host) == 1
+    with sessions() as worker:
+        row = worker.scalar(select(BillNotificationReceipt))
+        assert row.queued_payload is None and row.retry_at is None
+
+
+def test_empty_pull_and_both_ping_frames_leave_database_unchanged(api, monkeypatch):
+    client, sessions, auth, _ = api
+    engine = sessions.kw["bind"]
+    statements, commits = [], []
+    monkeypatch.setattr("sys.argv", ["uvicorn", "server:app", "--workers", "1"])
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+    client.portal.call(start_ws_relay)
+    assert app.state.ws_manager._relay is None
+    monkeypatch.delitem(app.dependency_overrides, get_db)
+    monkeypatch.setattr("src.database.SessionLocal", sessions)
+    monkeypatch.setattr("src.deps.SessionLocal", sessions)
+
+    @sql_event.listens_for(engine, "before_cursor_execute")
+    def observe(_, __, sql, *args):
+        statements.append(sql)
+
+    @sql_event.listens_for(engine, "commit")
+    def commit(_):
+        commits.append(True)
+
+    resp = client.get("/api/v1/sync/pull", params={"device_id": auth["device_id"], "since": 2000},
+                      headers={"X-Device-ID": auth["device_id"]})
+    assert resp.status_code == 200 and not resp.json()["changes"]
+    assert statements and all(sql.lstrip().startswith("SELECT") for sql in statements) and not commits
+
+    with client.websocket_connect("/ws?token=" + auth["access_token"]) as socket:
+        statements.clear()
+        for frame in ('{"type":"ping"}', '"ping"'):
+            socket.send_text(frame)
+            assert socket.receive_json() == {"type": "pong"}
+        assert not statements
+
+
+def test_empty_pull_clears_existing_failure(api):
+    client, sessions, auth, _ = api
+    from src.services.sync_health import record_failure
+
+    with sessions.begin() as db:
+        record_failure(db, auth["device_id"], "pull", "server_error")
+    response = client.get("/api/v1/sync/pull", params={"device_id": auth["device_id"], "since": 2000})
+    assert response.status_code == 200 and response.json()["changes"] == []
+    with sessions() as db:
+        assert db.get(DeviceSyncFailure, (auth["device_id"], "pull")) is None
+
+
+def test_preference_applies_existing_category_and_teaches_merchant_memory(api):
+    client, sessions, auth, _ = api
+    from src.models import UserCategoryProjection
+
+    with sessions.begin() as db:
+        uid = db.scalar(select(User.id))
+        db.add(UserCategoryProjection(user_id=uid, sync_id="work-dining", name="工作餐", kind="expense"))
+    body = {"device_id": auth["device_id"], "items": [
+        {**event("preferred", "支付成功¥28，商户：启腾"), "preferred_category_id": "work-dining"},
+        event("learned", "支付成功¥18，商户：启腾旗舰店"),
+    ]}
+    headers = {"X-Ingest-Async": "1"}
+    first = client.post(INGEST, headers=headers, json={**body, "items": body["items"][:1]})
+    next_bill = client.post(INGEST, headers=headers, json={**body, "items": body["items"][1:]})
+    assert first.status_code == next_bill.status_code == 200
+    assert first.json()["results"][0]["preferred_category_id"] == "work-dining"
+    assert next_bill.json()["results"][0]["transaction"]["category"] == "工作餐"
+
+
+def test_order_identity_matches_beyond_window_but_different_orders_stay_separate(api):
+    *_, post = api
+    first = event("first", "支付成功28.50元，商户：小李面馆，订单号：order001")
+    another = event("another", "支付成功28.50元，商户：小李面馆，订单号：order002", WECHAT)
+    delayed = event("delayed", "消费28.50元，订单号：order001", BANK, "2026-12-01T15:17:00+08:00")
+    assert [r["status"] for r in post([first, another, delayed]).json()["results"]] == [
+        "recorded", "recorded", "duplicate",
+    ]
+
+
 def test_multiple_ai_inputs_filter_and_replay(api, host):
     *_, post = api
     rows = [event("a", "晚餐账单见备注"), event("b", "午餐账单见备注"),
@@ -201,7 +336,7 @@ def test_cross_channel_window_direction_and_merchant(api):
             event("b", "消费28.50元，商户：小李面馆旗舰店", BANK, "2026-12-01T15:15:30+08:00"),
             event("later", "消费28.50元，商户：小李面馆", BANK, "2026-12-01T15:15:31+08:00"),
             event("different", "消费28.50元，商户：书店", BANK),
-            event("income", "到账28.50元，商户：小李面馆", BANK)]
+            event("income", "退款到账28.50元，商户：小李面馆", BANK)]
     statuses = [post([row]).json()["results"][0]["status"] for row in rows]
     assert statuses == ["recorded", "duplicate", "recorded", "recorded", "recorded"]
 
@@ -231,6 +366,19 @@ def test_concurrent_retries_only_write_once(api):
         assert len(db.scalars(select(ReadTxProjection)).all()) == 1
 
 
+def test_concurrent_portfolio_batch_replay_returns_one_batch(api):
+    client, _, _, _ = api
+    trade = {"symbol": "600519", "name": "证券测试", "asset_type": "stock", "side": "buy",
+             "price": "10.00", "shares": 100, "traded_at": "2026-12-01T15:15:00+08:00"}
+    url = "/api/v1/portfolio/trades?ledger_id=home"
+    payload = {"operation_id": "retry-batch", "trades": [trade, trade]}
+    with ThreadPoolExecutor(2) as pool:
+        responses = list(pool.map(lambda _: client.post(url, json=payload), range(2)))
+    assert responses[0].status_code == responses[1].status_code == 200
+    assert responses[0].json() == responses[1].json()
+    assert len(client.get(url).json()) == 2
+
+
 def test_auth_and_ledger_membership_before_parsing(api, host):
     client, sessions, _, post = api
     assert post([event()], ledger_id="foreign").status_code == 404
@@ -253,10 +401,15 @@ def test_settlement_prefers_order_number_and_preserves_an_unrelated_order(api):
     assert updated["id"] == original[1]["transaction"]["id"] and updated["tags"] == ["先用后付"]
 
 
-def test_failed_model_batch_leaves_no_receipt_or_transaction(api, monkeypatch):
+def test_failed_model_batch_leaves_no_receipt_or_transaction(api, monkeypatch, caplog):
     _, sessions, _, post = api
     monkeypatch.setenv("CODEXHOST_CLI_PATH", "missing-bill-parser-test-executable")
-    assert post([event(), event("ai", "午餐流水")]).status_code == 503
+    response = post([event(), event("ai", "午餐流水")])
+    assert response.status_code == 503
+    log = next(json.loads(record.message) for record in caplog.records if '"bill_ingest_failed"' in record.message)
+    assert log["request_id"] == response.headers["x-request-id"] and log["status"] == 503
+    assert log["stack"][-1]["type"] == "FileNotFoundError" and log["stack"][-1]["frames"]
+    assert "missing-bill-parser-test-executable" not in json.dumps(log)
     with sessions() as db:
         assert db.scalar(select(ReadTxProjection)) is None
     monkeypatch.setenv("CODEXHOST_CLI_PATH", "mock-local-tags")
@@ -273,10 +426,13 @@ def test_settlement_maps_alipay_funding_account_to_wallet(api):
 
 
 def test_broker_transfer_notification_maps_to_securities(api):
-    *_, post = api
+    _, sessions, _, post = api
     entry = event("securities", "银证转账：证券账户资金到账120元，付款方式：招商银行", BANK)
     tx = post([entry]).json()["results"][0]["transaction"]
-    assert tx["account"] == "证券账户"
+    assert tx["type"] == "transfer"
+    with sessions() as db:
+        stored = db.get(ReadTxProjection, (db.scalar(select(Ledger.id).where(Ledger.external_id == "home")), tx["id"]))
+        assert (stored.from_account_name, stored.to_account_name) == ("我的钱包", "证券账户")
 
 
 def test_single_ai_bill_and_environment_override(api, host, monkeypatch):
@@ -308,26 +464,19 @@ def test_incomplete_model_result_is_retryable_and_does_not_partially_commit(api,
     assert post(rows).json()["accepted"] == 2
 
 
-def test_ingest_coalesces_burst_notifications_into_single_ai_call_and_backfills_note(api, host, monkeypatch):
+def test_delayed_cross_channel_notification_backfills_note_without_ai(api, host):
     _, sessions, _, post = api
-    monkeypatch.setenv("BILL_INGEST_COALESCE_SECONDS", "0.25")
     cmb = event("cmb-burst", "您尾号1234账户消费11.40元，余额99.00元", BANK, "2026-12-03T09:11:02+08:00")
-    wechat = event("wx-burst", "商户：麦当劳\n支付11.40元，余额80.00元", WECHAT, "2026-12-03T09:11:03+08:00")
-
-    with ThreadPoolExecutor(2) as pool:
-        f1 = pool.submit(post, [cmb])
-        f2 = pool.submit(post, [wechat])
-        r1, r2 = f1.result(), f2.result()
-
+    wechat = event("wx-burst", "商户：麦当劳\n支付11.40元，余额80.00元", WECHAT, "2026-12-03T09:11:27+08:00")
+    r1, r2 = post([cmb]), post([wechat])
     assert r1.status_code == 200 and r2.status_code == 200
-    assert len(host) == 1
-    assert {row["event_id"] for row in host[0]} == {"cmb-burst", "wx-burst"}
+    assert not host
     statuses = [r1.json()["results"][0]["status"], r2.json()["results"][0]["status"]]
-    assert sorted(statuses) == ["duplicate", "recorded"]
+    assert statuses == ["recorded", "duplicate"]
     with sessions() as db:
         rows = db.scalars(select(ReadTxProjection)).all()
         assert len(rows) == 1
-        assert rows[0].note == "面馆"
+        assert rows[0].note == "麦当劳"
 
 
 def test_note_falls_back_to_notification_text_when_merchant_empty(api):

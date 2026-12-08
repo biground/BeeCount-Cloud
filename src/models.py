@@ -16,6 +16,7 @@ from sqlalchemy import (
     UniqueConstraint,
     event,
     false,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -145,11 +146,14 @@ class UserNotificationRead(Base):
 
 
 class BillNotificationReceipt(Base):
-    """Durable replay key and matching facts. Raw notifications stay out of the DB."""
+    """Durable replay key, matching facts and the payload of unfinished async work."""
 
     __tablename__ = "bill_notification_receipts"
     __table_args__ = (
         Index("ix_bill_receipts_match", "user_id", "ledger_id", "amount_cents", "happened_at"),
+        Index("ix_bill_receipts_order", "user_id", "ledger_id", "order_ref"),
+        Index("ix_bill_receipts_retry", "retry_at", sqlite_where=text("retry_at IS NOT NULL"),
+              postgresql_where=text("retry_at IS NOT NULL")),
     )
 
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
@@ -163,6 +167,21 @@ class BillNotificationReceipt(Base):
     merchant: Mapped[str | None] = mapped_column(Text)
     order_ref: Mapped[str | None] = mapped_column(String(64))
     pending: Mapped[bool] = mapped_column(Boolean, default=False)
+    currency: Mapped[str | None] = mapped_column(String(16))
+    queued_payload: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    result_json: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+
+
+class PortfolioTradeReceipt(Base):
+    __tablename__ = "portfolio_trade_receipts"
+
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    ledger_id: Mapped[str] = mapped_column(ForeignKey("ledgers.id", ondelete="CASCADE"), primary_key=True)
+    operation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    request_hash: Mapped[str] = mapped_column(String(64))
+    response_json: Mapped[dict] = mapped_column(JSON)
 
 
 class RecoveryCode(Base):
@@ -495,6 +514,7 @@ class SyncOperationReceipt(Base):
     entity_type: Mapped[str] = mapped_column(String(64))
     entity_sync_id: Mapped[str] = mapped_column(String(255))
     action: Mapped[str] = mapped_column(String(16))
+    request_hash: Mapped[str | None] = mapped_column(String(64))
 
 
 class SyncCursor(Base):

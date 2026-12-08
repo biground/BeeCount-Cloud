@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 import os
+from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -65,12 +66,16 @@ def _preview(db, user, ledger_external, filename, payload, offset):
         raise HTTPException(400, str(exc)) from exc
 
     items, drafts = [], []
+    occurrences = Counter()
     for row, tx in result.pop("rows"):
         raw = json.dumps({"record": row}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        occurrences[raw] += 1
+        if occurrences[raw] > 1:
+            raw += f"#{occurrences[raw]}"
         event_id = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         items.append({"event_id": event_id, "source": row})
         drafts.append({"event_id": event_id, "status": "parsed" if tx else "ignored", "transaction": tx})
-    known = _known_ids(db, user_id, ledger_id, [draft["event_id"] for draft in drafts])
+    known = _known_ids(db, user_id, ledger_id, [draft["event_id"] for draft in drafts], reimport=True)
     seen = set(known)
     unique, duplicates, ignored = [], 0, []
     for item, draft in zip(items, drafts, strict=True):
@@ -127,7 +132,8 @@ async def commit(body: CommitRequest, request: Request, user: User = Depends(get
         process, db, user, entry.target_ledger_id, entry.data.items, "import", entry.data.drafts)
     if cursor:
         if events:
-            await _broadcast_shared_resource_events(request=request, db=db, owner_user_id=db.get(Ledger, lid).user_id, events=events)
+            await _broadcast_shared_resource_events(ws_manager=request.app.state.ws_manager, db=db,
+                                                    owner_user_id=db.get(Ledger, lid).user_id, events=events)
         await broadcast_to_ledger(db=db, ws_manager=request.app.state.ws_manager, ledger_id=lid, payload={
             "type": "sync_change", "ledgerId": external, "serverCursor": cursor, "serverTimestamp": now.isoformat(),
         })

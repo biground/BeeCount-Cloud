@@ -74,13 +74,12 @@ def sync_client_version_check(
     request: Request,
     device: Device | None,
     db: Session,
-) -> None:
+    *,
+    update_on_success: bool = True,
+) -> str | None:
     """Refresh Device.app_version from request header and enforce min_app_version."""
     header_version = version_mod.extract_client_app_version(request.headers)
-    version_updated = False
-    if device is not None and header_version and device.app_version != header_version:
-        device.app_version = header_version
-        version_updated = True
+    new_version = header_version if device is not None and device.app_version != header_version else None
 
     effective_version = header_version
     if effective_version is None and device is not None:
@@ -88,7 +87,8 @@ def sync_client_version_check(
             effective_version = device.app_version
 
     if version_mod.is_version_below(effective_version, version_mod.MIN_APP_VERSION):
-        if version_updated:
+        if device is not None and new_version:
+            device.app_version = new_version
             db.commit()
         raise HTTPException(
             status_code=status.HTTP_426_UPGRADE_REQUIRED,
@@ -103,6 +103,9 @@ def sync_client_version_check(
                 "client_app_version": effective_version,
             },
         )
+    if device is not None and new_version and update_on_success:
+        device.app_version = new_version
+    return new_version
 
 
 __all__ = [

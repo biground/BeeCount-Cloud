@@ -1,3 +1,4 @@
+import json
 import logging
 
 from fastapi import APIRouter, Query, WebSocket
@@ -59,7 +60,11 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(default=""
             # every ~25s and waits for a pong. If the socket is silently broken,
             # the pong won't arrive and the client's no-frames timer forces a
             # reconnect. Tolerate malformed payloads silently.
-            if msg and '"ping"' in msg:
+            try:
+                frame = json.loads(msg)
+            except json.JSONDecodeError:
+                continue
+            if frame == "ping" or isinstance(frame, dict) and frame.get("type") == "ping":
                 try:
                     await websocket.send_text('{"type":"pong"}')
                 except Exception:

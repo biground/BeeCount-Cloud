@@ -334,6 +334,11 @@ def test_operation_receipts_distinguish_same_second_writes_replay_and_batch_reje
         assert missing["status"] == "rejected" and missing["winner"] is None
         assert send(first)["results"][0]["winner"]["payload"]["note"] == "keep remote note"
 
+        changed = send(event("second", 99, note="stale local note"))["results"][0]
+        assert (changed["status"], changed["reason"], changed["change_id"]) == (
+            "conflict", "operation_payload_mismatch", b["change_id"],
+        )
+
         tombstone = {**event("delete", 0), "action": "delete", "payload": {}}
         deleted = send(tombstone)["results"][0]["change_id"]
         late_replay = send(first)["results"][0]

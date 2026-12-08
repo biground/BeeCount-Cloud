@@ -8,7 +8,6 @@ import pytest
 import test_bill_notifications
 from PIL import Image, ImageDraw, ImageFont
 from sqlalchemy import select
-from starlette.websockets import WebSocketDisconnect
 
 from src.models import Ledger, LedgerMember, ReadTxProjection, UserTagProjection
 from src.routers.screenshots import screenshot_parser_module
@@ -147,34 +146,29 @@ def test_concurrent_screenshots_create_only_one_tag(api, screenshot_host):
         assert all(tags[0].sync_id in tx.tag_sync_ids_json for tx in txs)
 
 
-def test_notification_tagging_receives_existing_tags_and_original_context(api, screenshot_host):
+def test_notification_uses_existing_tag_without_a_model_call(api, screenshot_host):
     client, _, _, post = api
     screenshot_host["reply"] = transaction(tags=["可报销"])
     assert client.post(URL, files={"file": ("bill.png", image_bytes())}, data={"ledger_id": "home"}).status_code == 200
-    screenshot_host["tag_reply"] = ["报销"]
+    screenshot_host["tasks"].clear()
     response = post([test_bill_notifications.event("work-trip", "成功付款5.20元，商户：车站，可报销的差旅")])
     assert response.status_code == 200, response.text
     assert response.json()["results"][0]["transaction"]["tags"] == ["可报销"]
-    task = next(task for task in screenshot_host["tasks"] if "TAGGING_JSON\n" in task)
-    data = json.loads(task.split("TAGGING_JSON\n", 1)[1])
-    assert "可报销" in data["known_tags"]
-    assert "可报销的差旅" in data["transactions"][0]["context"]
+    assert screenshot_host["tasks"] == []
 
 
-def test_file_import_tags_every_row_using_existing_tags_and_original_context(api, screenshot_host):
+def test_file_import_uses_rules_for_tags_after_model_mapping(api, screenshot_host):
     client, _, _, _ = api
     screenshot_host["reply"] = transaction(tags=["可报销"])
     assert client.post(URL, files={"file": ("bill.png", image_bytes())}, data={"ledger_id": "home"}).status_code == 200
-    screenshot_host["tag_reply"] = ["报销"]
+    screenshot_host["tasks"].clear()
     content = "日期,金额,类型,商户,备注\n2026-11-01,19,支出,车站,待报销差旅\n".encode()
     response = client.post("/api/v1/import/ai-file/preview", files={"file": ("bill.csv", content)},
                            data={"ledger_id": "home", "tz_offset_minutes": "480"})
     assert response.status_code == 200, response.text
     preview = response.json()
     assert preview["sample_transactions"][0]["tags"] == ["可报销"]
-    task = next(task for task in screenshot_host["tasks"] if "TAGGING_JSON\n" in task)
-    data = json.loads(task.split("TAGGING_JSON\n", 1)[1])
-    assert "可报销" in data["known_tags"] and "待报销差旅" in data["transactions"][0]["context"]
+    assert len(screenshot_host["tasks"]) == 1 and "FILE_MAPPING_JSON\n" in screenshot_host["tasks"][0]
     assert client.post("/api/v1/import/ai-file/commit", json={"preview_id": preview["preview_id"]}).json()["accepted"] == 1
 
 
@@ -195,9 +189,9 @@ def test_shared_ledger_editor_creates_tag_in_owner_dictionary_and_broadcasts(api
         with client.websocket_connect("/ws?token=" + editor["access_token"]) as editor_socket:
             response = client.post(URL, files={"file": ("bill.png", image_bytes())}, data={"ledger_id": "home"})
             assert response.status_code == 200, response.text
-            with pytest.raises(WebSocketDisconnect) as disconnect:
-                editor_socket.receive_json()
-            assert disconnect.value.code == 1012  # Existing shared-resource reconciliation contract.
+            shared = editor_socket.receive_json()
+            assert shared["type"] == "shared_resource_change" and shared["payload"]["name"] == "团队活动"
+            assert editor_socket.receive_json()["type"] == "sync_change"
             assert owner_socket.receive_json()["type"] == "sync_change"
     with sessions() as db:
         tag = db.scalar(select(UserTagProjection))
