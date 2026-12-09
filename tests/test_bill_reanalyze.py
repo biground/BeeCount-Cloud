@@ -16,17 +16,17 @@ from src.services.bill_notifications import parser_module
 reanalyze_api = bills_api
 BATCH = "/api/v1/transactions/reanalyze-batch"
 STATUS = "/api/v1/transactions/reanalyze-status"
-NOW = "2026-12-09T10:30:00+08:00"
+NOW = "2026-12-09T02:30:00Z"
 
 
-def push(api, tx_id, amount, *, at=NOW, attachments=None, **fields):
+def push(api, tx_id, amount, *, at=NOW, attachments=None, device_id=None, **fields):
     client, _, auth, _ = api
     payload = dict(syncId=tx_id, type="expense", amount=amount, happenedAt=NOW,
                    categoryName="购物消费", accountName="我的钱包", note="超市", **fields)
     if attachments is not None:
         payload["attachments"] = attachments
     response = client.post("/api/v1/sync/push", json={
-        "device_id": auth["device_id"], "return_results": True, "changes": [{
+        "device_id": device_id or auth["device_id"], "return_results": True, "changes": [{
             "ledger_id": "home", "entity_type": "transaction", "entity_sync_id": tx_id,
             "action": "upsert", "payload": payload, "updated_at": at,
         }],
@@ -111,6 +111,90 @@ def upload(api, monkeypatch, tmp_path, index=0):
     assert response.status_code == 200, response.text
     result = response.json()
     return dict(cloud_file_id=result["file_id"], file_name=result["file_name"], sha256=result["sha256"], sort_order=index)
+
+
+@pytest.mark.parametrize("in_header", [False, True], ids=["body", "header"])
+def test_reanalyze_accepts_same_device_push_skipped_by_incremental_pull(reanalyze_api, monkeypatch, in_header):
+    client, sessions, auth, _ = reanalyze_api
+    monkeypatch.setattr("src.deps.SessionLocal", sessions)
+    device_id = auth["device_id"]
+    assert push(reanalyze_api, "tx_baseline", 10)["status"] == "accepted"
+    initial = client.get("/api/v1/sync/pull", params={"since": 0, "device_id": device_id})
+    assert initial.status_code == 200
+    app_cursor = initial.json()["server_cursor"]
+    pushed = push(reanalyze_api, "tx_local", 30)
+    assert pushed["status"] == "accepted" and pushed["change_id"] > app_cursor > 0
+    incremental = client.get("/api/v1/sync/pull", params={"since": app_cursor, "device_id": device_id})
+    assert incremental.status_code == 200
+    assert incremental.json()["changes"] == [] and incremental.json()["server_cursor"] == app_cursor
+
+    rows = [item("tx_local", base_change_id=app_cursor, edited_fields={"note": "用户本机修改"})]
+    body = dict(ledger_id="home", operation_id="same-device", tz_offset_minutes=480, items=rows)
+    if in_header:
+        accepted = client.post(BATCH, json=body, headers={"X-Device-Id": device_id})
+    else:
+        accepted = client.post(BATCH, json=dict(body, device_id=device_id))
+    assert accepted.status_code == 202, accepted.text
+    replay = submit(reanalyze_api, "same-device", rows)
+    assert replay.status_code == 202 and replay.json() == accepted.json()
+
+
+def test_reanalyze_rejects_a_newer_edit_from_another_device(reanalyze_api):
+    client, sessions, _, _ = reanalyze_api
+    initial = push(reanalyze_api, "tx_conflict", 30)
+    assert initial["status"] == "accepted"
+    other = client.post("/api/v1/auth/login", json={
+        "email": "bills@example.com", "password": "example-123", "client_type": "app",
+        "device_name": "another phone", "platform": "android",
+    })
+    assert other.status_code == 200
+    changed = push(reanalyze_api, "tx_conflict", 31, device_id=other.json()["device_id"],
+                   at=(datetime.fromisoformat(NOW) + timedelta(seconds=1)).isoformat())
+    assert changed["status"] == "accepted" and changed["change_id"] > initial["change_id"]
+
+    response = submit(reanalyze_api, "other-device", [item("tx_conflict", base_change_id=initial["change_id"])])
+    assert response.status_code == 409 and response.json()["detail"] == "Transaction has changed"
+    with sessions() as db:
+        assert db.scalar(select(BillReanalyzeJob)) is None
+
+
+def test_unchanged_update_reports_zero_cursor_without_a_sync_change(reanalyze_api, local_model, monkeypatch):
+    client, _, auth, _ = reanalyze_api
+    pushed = push(reanalyze_api, "tx_unchanged", 30, categoryKind="expense")
+    assert pushed["status"] == "accepted"
+    calls = local_model(lambda rows: [{
+        "item_operation_id": rows[0]["item_operation_id"], "mode": "update", "transaction": {"note": "超市"},
+    }])
+    accepted = submit(reanalyze_api, "unchanged", [item(
+        "tx_unchanged", base_change_id=pushed["change_id"], attachments=[],
+        edited_fields={"type": "expense", "amount": 30, "happened_at": NOW, "note": "超市", "tags": []},
+    )])
+    assert accepted.status_code == 202
+    drain(reanalyze_api, monkeypatch)
+    result, = jobs(reanalyze_api, accepted.json()["batch_id"])
+    assert len(calls) == 1 and (result["status"], result["mode"], result["max_change_id"]) == ("succeeded", "update", 0)
+    pull = client.get("/api/v1/sync/pull", params={"since": pushed["change_id"], "device_id": auth["device_id"]})
+    assert pull.status_code == 200 and pull.json()["changes"] == []
+
+
+@pytest.mark.parametrize("error", [OSError, ValueError])
+def test_parser_configuration_error_releases_the_job_into_backoff(reanalyze_api, monkeypatch, error):
+    def unavailable(*args):
+        raise error("parser configuration unavailable")
+
+    monkeypatch.setattr(parser_module(), "BillParser", unavailable)
+    monkeypatch.setenv("BILL_REANALYZE_THROTTLE_SECONDS", "0")
+    assert push(reanalyze_api, "tx_retry", 30)["status"] == "accepted"
+    accepted = submit(reanalyze_api, "retry", [item("tx_retry")])
+    assert accepted.status_code == 202
+    with reanalyze_api[1]() as db:
+        batch, _ = bill_reanalyze.claim_batch(db)
+        assert batch is not None
+        bill_reanalyze.execute_batch(db, batch)
+        job = db.scalar(select(BillReanalyzeJob))
+        assert job.status == "queued" and job.attempts == 1
+        remaining = job.retry_at.replace(tzinfo=timezone.utc) - datetime.now(timezone.utc)
+        assert timedelta(0) < remaining <= timedelta(seconds=30)
 
 
 def test_reanalyze_idempotently_accepts_and_coalesces_five_text_updates(reanalyze_api, local_model, monkeypatch):

@@ -907,7 +907,7 @@ class ReanalyzeItem(BaseModel):
 
 class ReanalyzeBatchRequest(BaseModel):
     operation_id: ReanalyzeOperationId
-    device_id: str = Field(min_length=1, max_length=128)
+    device_id: str | None = Field(default=None, min_length=1, max_length=128)
     ledger_id: str = Field(min_length=1, max_length=128)
     tz_offset_minutes: int = Field(default=480, gt=-1440, lt=1440)
     items: list[ReanalyzeItem] = Field(min_length=1, max_length=100)

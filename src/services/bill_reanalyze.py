@@ -62,12 +62,14 @@ def _attachment(ref, file):
             "width": ref.width, "height": ref.height, "sortOrder": ref.sort_order}
 
 
-def enqueue(db, user, body):
+def enqueue(db, user, body, *, request_device_id):
     ledger = target_ledger(db, user.id, body.ledger_id)
     lock_ledger_for_materialize(db, ledger.id)
     ledger = target_ledger(db, user.id, body.ledger_id)
     scope = (Job.user_id == user.id, Job.ledger_id == ledger.id)
-    digest = _hash_request("POST", "/transactions/reanalyze-batch", body.model_dump(mode="json", exclude_unset=True))
+    request_payload = body.model_dump(mode="json", exclude_unset=True)
+    request_payload["device_id"] = request_device_id
+    digest = _hash_request("POST", "/transactions/reanalyze-batch", request_payload)
     prior = db.execute(select(Job.batch_id, Job.request_hash).where(*scope, Job.operation_id == body.operation_id)
                        .limit(1)).first()
     if prior:
@@ -82,9 +84,11 @@ def enqueue(db, user, body):
             raise HTTPException(422, "Repeated item_operation_id or tx_id")
         if db.scalar(select(Job.id).where(*scope, Job.item_operation_id.in_(item_ids)).limit(1)):
             raise HTTPException(409, "Item operation ID already used")
-        current = {row.sync_id: row for row in db.scalars(select(ReadTxProjection).where(
-            ReadTxProjection.ledger_id == ledger.id, ReadTxProjection.sync_id.in_(tx_ids),
-        ))}
+        current = {tx.sync_id: (tx, device_id) for tx, device_id in db.execute(
+            select(ReadTxProjection, SyncChange.updated_by_device_id)
+            .outerjoin(SyncChange, SyncChange.change_id == ReadTxProjection.source_change_id)
+            .where(ReadTxProjection.ledger_id == ledger.id, ReadTxProjection.sync_id.in_(tx_ids))
+        )}
         missing = tx_ids - current.keys()
         if missing and db.scalar(_tombstones(ledger.id).where(SyncChange.entity_sync_id.in_(missing)).limit(1)):
             raise HTTPException(409, "Transaction has been deleted")
@@ -93,7 +97,7 @@ def enqueue(db, user, body):
         due = now + timedelta(seconds=float(os.getenv("BILL_REANALYZE_THROTTLE_SECONDS", "10")))
         batch_id = str(uuid4())
         for item in body.items:
-            tx = current.get(item.tx_id)
+            tx, last_device_id = current.get(item.tx_id, (None, None))
             _assert_can_modify_entity(db=db, ledger=ledger, current_user=user, entity_sync_id=item.tx_id)
             fields = item.edited_fields.model_dump(mode="json", exclude_unset=True)
             for key in ("amount", "happened_at", "type"):
@@ -106,7 +110,9 @@ def enqueue(db, user, body):
             if tx is not None:
                 if tx.tx_type == "transfer":
                     raise HTTPException(422, "Transfers cannot be reanalyzed")
-                if item.base_change_id is not None and tx.source_change_id > item.base_change_id:
+                # Incremental pull skips a device's own pushes, so its cursor can lag its edits.
+                if (item.base_change_id is not None and tx.source_change_id > item.base_change_id
+                        and last_device_id != request_device_id):
                     raise HTTPException(409, "Transaction has changed")
             if item.attachments is not None:
                 if any(ref.cloud_file_id not in files for ref in item.attachments):
@@ -273,9 +279,17 @@ def _write_result(db, job, user, ledger, parser, output, now, cursors, events):
         bill = output["transaction"].copy()
         if "tags" in job.payload_json["edited_fields"]:
             bill.setdefault("tags", job.payload_json["edited_fields"]["tags"])
-        _diff_entity_list(db, ledger, user, DEVICE_ID, now, [prev] if prev else [], [mutate(base, bill)], "transaction", cursors)
+        edited = mutate(base, bill)
+        if prev is not None and edited.get("attachments") == []:
+            prev.setdefault("attachments", [])
+        # Actor stamps and explicit empty fields alone do not change the transaction.
+        if prev is None or any(
+            prev.get(key) != edited.get(key)
+            for key in (prev.keys() | edited.keys()) - {"createdByUserId", "updatedByUserId"}
+        ):
+            _diff_entity_list(db, ledger, user, DEVICE_ID, now, [prev] if prev else [], [edited], "transaction", cursors)
         return {"mode": mode, "target_tx_id": job.tx_id, "created_tx_ids": [],
-                "max_change_id": max(cursors, default=row.source_change_id if row else 0)}
+                "max_change_id": max(cursors, default=0)}
 
     bills, discount = _split_amounts(base, output["transactions"])
     children = []
@@ -308,7 +322,10 @@ def execute_batch(db, batch):
         user, ledger = _access(db, user_id, ledger_id)
         module = parser_module()
         reanalysis = parser_module("reanalyze_parser")
-        parser = module.BillParser(ledger.currency, known_tags(db, ledger))
+        try:
+            parser = module.BillParser(ledger.currency, known_tags(db, ledger))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(503, "Bill parser configuration unavailable") from exc
         from ..routers.ai.parse_tx_image import _load_ledger_context
 
         categories, accounts, _ = _load_ledger_context(db, ledger.external_id, user_id)

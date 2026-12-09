@@ -1,7 +1,7 @@
 import asyncio
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -20,9 +20,17 @@ router = APIRouter(dependencies=[Depends(require_any_scopes(SCOPE_APP_WRITE, SCO
 
 
 @router.post("/reanalyze-batch", status_code=202)
-async def reanalyze_batch(body: ReanalyzeBatchRequest, request: Request, user: User = Depends(get_current_user),
-                          db: Session = Depends(get_db)):
-    result = await run_in_threadpool(enqueue, db, user, body)
+async def reanalyze_batch(
+    body: ReanalyzeBatchRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    x_device_id: Annotated[str | None, Header(alias="X-Device-Id", min_length=1, max_length=128)] = None,
+):
+    device_id = x_device_id or body.device_id
+    if device_id is None:
+        raise HTTPException(422, "Provide X-Device-Id or device_id")
+    result = await run_in_threadpool(enqueue, db, user, body, request_device_id=device_id)
     wake = getattr(request.app.state, "bill_reanalyze_wake", None)
     if wake is not None:
         wake.set()
