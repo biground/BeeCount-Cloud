@@ -27,7 +27,7 @@ from .metrics import metrics
 from .observability import configure_logging, install_request_middleware
 from .bootstrap_admin import ensure_admin
 from .routers import admin, attachments, auth, devices, pats, profile, read, recurring, sync, write, ws
-from .routers import admin_backup, bill_notifications, mcp_calls, notifications, screenshots, two_factor
+from .routers import admin_backup, bill_notifications, bill_reanalyze, mcp_calls, notifications, screenshots, two_factor
 from .routers import ai as ai_router
 from .routers import import_data as import_router
 from .routers import invites as invites_router
@@ -121,6 +121,20 @@ async def stop_bill_ingest() -> None:
     app.state.bill_ingest_stopping = True
     app.state.bill_ingest_wake.set()
     await app.state.bill_ingest_task
+
+
+@app.on_event("startup")
+async def start_bill_reanalyze() -> None:
+    app.state.bill_reanalyze_wake = asyncio.Event()
+    app.state.bill_reanalyze_stopping = False
+    app.state.bill_reanalyze_task = asyncio.create_task(bill_reanalyze.consume_pending(app))
+
+
+@app.on_event("shutdown")
+async def stop_bill_reanalyze() -> None:
+    app.state.bill_reanalyze_stopping = True
+    app.state.bill_reanalyze_wake.set()
+    await app.state.bill_reanalyze_task
 
 
 @app.on_event("startup")
@@ -273,6 +287,7 @@ app.include_router(profile.router, prefix=f"{settings.api_prefix}/profile", tags
 app.include_router(recurring.router, prefix=settings.api_prefix, tags=["recurring-rules"])
 app.include_router(notifications.router, prefix=f"{settings.api_prefix}/notifications", tags=["notifications"])
 app.include_router(bill_notifications.router, prefix=f"{settings.api_prefix}/notifications", tags=["notifications"])
+app.include_router(bill_reanalyze.router, prefix=f"{settings.api_prefix}/transactions", tags=["transactions"])
 app.include_router(screenshots.router, prefix=f"{settings.api_prefix}/screenshots", tags=["screenshots"])
 app.include_router(pats.router, prefix=f"{settings.api_prefix}/profile/pats", tags=["pats"])
 app.include_router(

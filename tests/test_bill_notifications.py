@@ -37,6 +37,7 @@ def event(key="one", content="你已成功付款28.50元", package=ALIPAY, at="2
 def api(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEXHOST_CLI_PATH", "mock-local-tags")
     monkeypatch.setenv("BILL_PARSER_RECORDS_DIR", str(tmp_path / "local-records"))
+    monkeypatch.delenv("BILL_PARSER_BRIDGE_URL", raising=False)
     replies = {}
     real_run = subprocess.run
 
@@ -189,16 +190,17 @@ def test_async_header_accepts_mixed_batch_before_model_and_replays_receipts(api,
 
 def test_durable_work_is_processed_after_worker_restart_and_retries(api, host, monkeypatch):
     client, sessions, auth, _ = api
+    monkeypatch.setenv("BILL_INGEST_THROTTLE_SECONDS", "0")
     body = {"device_id": auth["device_id"], "items": [event("async", "晚餐账单见备注")]}
     response = client.post(INGEST, headers={"X-Ingest-Async": "1"}, json=body)
     assert response.status_code == 202 and not host
 
     with sessions() as worker:
-        job, _ = ingest_router._claim_next(worker)
-        assert job[1]["event_id"] == "async"
+        batch, _ = ingest_router._claim_next_batch(worker)
+        assert batch[2][0]["event_id"] == "async"
         with monkeypatch.context() as patch:
             patch.setenv("CODEXHOST_CLI_PATH", "missing-async-test-executable")
-            assert ingest_router._execute_job(worker, job) is None
+            ingest_router._execute_batch(worker, batch)
     assert client.get(f"{INGEST}/async").json()["status"] == "queued"
     with sessions.begin() as worker:
         row = worker.scalar(select(BillNotificationReceipt))
@@ -226,6 +228,118 @@ def test_durable_work_is_processed_after_worker_restart_and_retries(api, host, m
     with sessions() as worker:
         row = worker.scalar(select(BillNotificationReceipt))
         assert row.queued_payload is None and row.retry_at is None
+
+
+def test_async_worker_drains_a_hundred_in_five_calls_with_one_item_backoff(api, host, monkeypatch):
+    client, sessions, auth, _ = api
+    monkeypatch.setenv("BILL_INGEST_THROTTLE_SECONDS", "0.05")
+    run = subprocess.run
+
+    def omit_one_event(argv, **kwargs):
+        response = run(argv, **kwargs)
+        if argv[1:3] == ["thread", "read"]:
+            reply = json.loads(response.stdout)
+            reply["result"]["text"] = json.dumps([
+                row for row in json.loads(reply["result"]["text"]) if row["event_id"] != "tail-033"
+            ])
+            response.stdout = json.dumps(reply)
+        return response
+
+    monkeypatch.setattr(subprocess, "run", omit_one_event)
+    headers = {"X-Ingest-Async": "1"}
+    body = {"device_id": auth["device_id"], "ledger_id": "home"}
+    local = client.post(INGEST, headers=headers, json=dict(body, items=[event("tier-1")]))
+    assert local.status_code == 200 and local.json()["results"][0]["status"] == "recorded"
+    response = client.post(INGEST, headers=headers, json=dict(body, items=[
+        event(f"tail-{i:03}", "晚餐账单见备注", at=(datetime(2026, 12, 1, tzinfo=timezone.utc)
+                                               + timedelta(minutes=5 * i)).isoformat()) for i in range(100)
+    ]))
+    assert response.status_code == 202 and not host
+
+    monkeypatch.setattr(ingest_router, "SessionLocal", sessions)
+
+    async def drain():
+        await start_bill_ingest()
+        try:
+            async with asyncio.timeout(8):
+                while True:
+                    with sessions() as db:
+                        if db.scalar(select(BillNotificationReceipt.event_id).where(
+                                BillNotificationReceipt.attempts == 0,
+                                BillNotificationReceipt.retry_at.is_not(None))) is None:
+                            break
+                    await asyncio.sleep(0.02)
+        finally:
+            await stop_bill_ingest()
+
+    client.portal.call(drain)
+    assert [len(batch) for batch in host] == [20] * 5
+    with sessions() as db:
+        receipts = list(db.scalars(select(BillNotificationReceipt).where(BillNotificationReceipt.event_id.like("tail-%"))))
+        assert sum(r.result_json is not None and r.result_json["status"] == "recorded" for r in receipts) == 99
+        failed, = [r for r in receipts if r.result_json is None]
+        assert failed.event_id == "tail-033" and failed.attempts == 1 and failed.queued_payload
+        assert timedelta(seconds=10) < failed.retry_at.replace(tzinfo=timezone.utc) - datetime.now(timezone.utc) < timedelta(seconds=35)
+
+
+def test_async_window_flushes_later_arrivals_without_mixing_ledgers(api, host, monkeypatch):
+    client, sessions, auth, _ = api
+    monkeypatch.delenv("BILL_INGEST_THROTTLE_SECONDS", raising=False)
+    start = datetime.now(timezone.utc)
+    for ledger_id, event_id in [("home", "first"), ("travel", "travel"), ("home", "second")]:
+        response = client.post(INGEST, headers={"X-Ingest-Async": "1"}, json={
+            "device_id": auth["device_id"], "ledger_id": ledger_id,
+            "items": [event(event_id, "晚餐账单见备注")],
+        })
+        assert response.status_code == 202
+    with sessions.begin() as db:
+        batch, delay = ingest_router._claim_next_batch(db)
+        assert batch is None and 0 < delay <= 10
+        first = db.scalar(select(BillNotificationReceipt).where(BillNotificationReceipt.event_id == "first"))
+        assert first.retry_at.replace(tzinfo=timezone.utc) >= start + timedelta(seconds=10)
+        first.retry_at = start
+    with sessions() as db:
+        batch, _ = ingest_router._claim_next_batch(db)
+        assert {row["event_id"] for row in batch[2]} == {"first", "second"}
+        ingest_router._execute_batch(db, batch)
+        waiting, delay = ingest_router._claim_next_batch(db)
+        assert waiting is None and delay > 0
+    assert len(host) == 1
+    assert client.get(f"{INGEST}/travel", params={"ledger_id": "travel"}).json()["status"] == "queued"
+
+
+def test_async_terminal_failure_records_only_recoverable_paid_amounts(api, host, monkeypatch):
+    client, sessions, auth, _ = api
+    response = client.post(INGEST, headers={"X-Ingest-Async": "1"}, json={
+        "device_id": auth["device_id"], "items": [event("paid", "午餐流水¥28.50"), event("unknown", "晚餐流水")],
+    })
+    assert response.status_code == 202
+    run = subprocess.run
+
+    def no_model_items(argv, **kwargs):
+        result = run(argv, **kwargs)
+        if argv[1:3] == ["thread", "read"]:
+            result.stdout = json.dumps({"status": "completed", "result": {"text": "[]"}})
+        return result
+
+    monkeypatch.setattr(subprocess, "run", no_model_items)
+    with sessions.begin() as db:
+        for receipt in db.scalars(select(BillNotificationReceipt)):
+            receipt.attempts = 7
+            receipt.retry_at = datetime.now(timezone.utc)
+    with sessions() as db:
+        for _ in range(2):
+            batch, _ = ingest_router._claim_next_batch(db)
+            assert len(batch[2]) == 1
+            ingest_router._execute_batch(db, batch)
+    assert len(host) == 2
+    paid = client.get(f"{INGEST}/paid").json()
+    assert paid["degraded"] and paid["transaction"]["amount"] == 28.50
+    assert paid["transaction"]["tags"] == ["待核对"]
+    assert client.get(f"{INGEST}/unknown").json()["status"] == "failed"
+    assert client.post(INGEST, headers={"X-Ingest-Async": "1"}, json={
+        "device_id": auth["device_id"], "items": [event("paid", "午餐流水¥28.50"), event("unknown", "晚餐流水")],
+    }).status_code == 200
 
 
 def test_empty_pull_and_both_ping_frames_leave_database_unchanged(api, monkeypatch):

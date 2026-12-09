@@ -1,8 +1,9 @@
 import re
 from datetime import datetime
-from typing import Any, Literal
+from decimal import Decimal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, Field, field_validator
 
 
 # 6 位 hex，开头必须有 #；字母大小写都接受，validator 会归一化成大写。
@@ -863,6 +864,53 @@ class WriteEntityDeleteRequest(WriteBaseRequest):
 
 class WriteTransactionDeleteRequest(WriteEntityDeleteRequest):
     expected_revision: int | None = Field(default=None, ge=0)
+
+
+class ReanalyzeEditedFields(BaseModel):
+    type: Literal["expense", "income"] | None = None
+    amount: Decimal | None = Field(default=None, gt=0, lt=10**12, decimal_places=2)
+    happened_at: AwareDatetime | None = None
+    category_id: str | None = Field(default=None, max_length=255)
+    category_name: str | None = None
+    account_id: str | None = Field(default=None, max_length=255)
+    account_name: str | None = None
+    note: str | None = None
+    tags: list[str] | None = None
+    currency_code: str | None = Field(default=None, max_length=16)
+    native_amount: Decimal | None = Field(default=None, ge=0, lt=10**12)
+    exclude_from_stats: bool | None = None
+    exclude_from_budget: bool | None = None
+
+
+class ReanalyzeAttachment(BaseModel):
+    cloud_file_id: str = Field(min_length=1, max_length=36)
+    file_name: str | None = Field(default=None, max_length=255)
+    original_name: str | None = Field(default=None, max_length=255)
+    sha256: str | None = Field(default=None, max_length=64)
+    file_size: int | None = Field(default=None, ge=0)
+    width: int | None = Field(default=None, ge=0)
+    height: int | None = Field(default=None, ge=0)
+    sort_order: int = Field(default=0, ge=0)
+
+
+ReanalyzeOperationId = Annotated[str, Field(min_length=1, max_length=64)]
+
+
+class ReanalyzeItem(BaseModel):
+    item_operation_id: ReanalyzeOperationId
+    tx_id: str = Field(min_length=1, max_length=255)
+    base_change_id: int | None = Field(default=None, ge=0)
+    reanalyze_note: str = Field(default="", max_length=2000)
+    edited_fields: ReanalyzeEditedFields = Field(default_factory=ReanalyzeEditedFields)
+    attachments: list[ReanalyzeAttachment] | None = Field(default=None, max_length=9)
+
+
+class ReanalyzeBatchRequest(BaseModel):
+    operation_id: ReanalyzeOperationId
+    device_id: str = Field(min_length=1, max_length=128)
+    ledger_id: str = Field(min_length=1, max_length=128)
+    tz_offset_minutes: int = Field(default=480, gt=-1440, lt=1440)
+    items: list[ReanalyzeItem] = Field(min_length=1, max_length=100)
 
 
 class WriteAccountCreateRequest(WriteBaseRequest):

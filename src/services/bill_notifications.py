@@ -44,18 +44,21 @@ from ..snapshot_mutator import (
 logger = logging.getLogger(__name__)
 _parser_lock = Lock()
 _live_tx = and_(ReadTxProjection.ledger_id == Receipt.ledger_id, ReadTxProjection.sync_id == Receipt.tx_id)
+LEASE = timedelta(minutes=11)
+MAX_ATTEMPTS = 8
 
 
-def parser_module():
+def parser_module(name="bill_parser"):
     with _parser_lock:
-        return _load_parser()
+        return _load_parser(name)
 
 
 @lru_cache
-def _load_parser():
+def _load_parser(name):
     root = Path(os.environ.get("BILL_PARSER_WORKSPACE", Path(__file__).resolve().parents[3] / "bill-parser-workspace"))
-    spec = importlib.util.spec_from_file_location("beecount_bill_parser", root / "bill_parser.py")
-    if spec is None or spec.loader is None or not (root / "bill_parser.py").is_file():
+    path = root / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"beecount_{name}", path)
+    if spec is None or spec.loader is None or not path.is_file():
         raise HTTPException(503, "Bill parser workspace unavailable")
     module = importlib.util.module_from_spec(spec)
     try:
@@ -136,7 +139,7 @@ def _build_note(row, bill):
     return " ".join(str(raw).split())[:80]
 
 
-def _write(db, ledger, user, bill, previous, parser, cursors, events, now, row=None):
+def resource_writer(db, ledger, user, parser, cursors, events, now, tx_type, device_id, currency=None):
     def resource(kind, name, parent=None):
         if not name:
             return None
@@ -144,7 +147,7 @@ def _write(db, ledger, user, bill, previous, parser, cursors, events, now, row=N
         query = select(model.sync_id).where(model.user_id == ledger.user_id, model.name == name)
         parent_id = None
         if kind == "category":
-            query = query.where(UserCategoryProjection.kind == bill["type"])
+            query = query.where(UserCategoryProjection.kind == tx_type)
             if parent:
                 parent_id = resource("category", parent)
                 query = query.where(UserCategoryProjection.parent_sync_id == parent_id,
@@ -158,20 +161,25 @@ def _write(db, ledger, user, bill, previous, parser, cursors, events, now, row=N
             found = db.scalar(query.order_by(model.sync_id).limit(1))
         if found or (ledger.user_id != user.id and kind != "tag"):
             return found
-        fields = {"name": name, "kind": bill["type"], "currency": bill.get("currency") or ledger.currency}
+        fields = {"name": name, "kind": tx_type, "currency": currency or ledger.currency}
         snapshot = {}
         if parent:
             fields.update(parent_sync_id=parent_id, parent_name=parent, level=2)
-            snapshot = {"categories": [{"syncId": parent_id, "name": parent, "kind": bill["type"], "level": 1}]}
+            snapshot = {"categories": [{"syncId": parent_id, "name": parent, "kind": tx_type, "level": 1}]}
         snap, sid = create(snapshot, _payload_with_actor(fields, user))
         created = snap[key][-1]
         owner = db.get(User, ledger.user_id) if kind == "tag" else user
-        _diff_entity_list(db, ledger, owner, "bill-parser", now, [], [created], kind, cursors)
+        _diff_entity_list(db, ledger, owner, device_id, now, [], [created], kind, cursors)
         if kind == "tag":
             parser.known_tags.append(name)
         events.append({"resource_type": kind, "action": "upsert", "sync_id": sid, "payload": created})
         return sid
 
+    return resource
+
+
+def _write(db, ledger, user, bill, previous, parser, cursors, events, now, row=None):
+    resource = resource_writer(db, ledger, user, parser, cursors, events, now, bill["type"], "bill-parser", bill.get("currency"))
     tags = bill["tags"]
     if previous:
         tags = [t for t in (previous.tags_csv or "").split(",") if t and t != parser.pending_tag]
@@ -235,6 +243,29 @@ def receipt_result(receipt):
     return {"event_id": receipt.event_id, "status": "queued" if receipt.queued_payload is not None else "duplicate"}
 
 
+def retry_delay(attempt):
+    return timedelta(seconds=min(3600, 30 * 2 ** (attempt - 1)))
+
+
+def defer_receipt(receipt, now, reason, *, terminal=False):
+    if terminal or receipt.attempts >= MAX_ATTEMPTS:
+        receipt.result_json = {"event_id": receipt.event_id, "status": "failed", "reason": reason}
+        receipt.queued_payload = receipt.retry_at = None
+    else:
+        receipt.retry_at = now + retry_delay(receipt.attempts)
+
+
+def _degraded_bill(module, parser, row):
+    text = module.row_text(row)
+    amount = module.paid_amount(text, False)
+    if amount is None or not 0 < amount < 10**12:
+        return None
+    income = module.INCOME.search(text) and not module.EXPENSE.search(text)
+    return {"type": "income" if income else "expense", "amount": float(amount),
+            "category": "补贴理财" if income else "购物消费", "merchant": "", "tags": ["待核对"],
+            "happened_at": row["posted_at"], "account": parser.rules["packages"].get(row["package_name"], "")}
+
+
 def log_ingest_failure(exc, *, request_id=None):
     stack = []
     cause = exc
@@ -251,7 +282,8 @@ def log_ingest_failure(exc, *, request_id=None):
                                   "status": getattr(exc, "status_code", 500), "stack": stack}))
 
 
-def process(db, user, external, items, mode, preparsed=None, *, accept_async=False, queued_ledger_id=None):
+def process(db, user, external, items, mode, preparsed=None, *, accept_async=False,
+            queued_ledger_id=None, claims=None):
     module = parser_module()
     ledger = target_ledger(db, user.id, external)
     consume = queued_ledger_id is not None
@@ -280,13 +312,15 @@ def process(db, user, external, items, mode, preparsed=None, *, accept_async=Fal
     except (OSError, ValueError) as exc:
         raise HTTPException(503, "Bill parser configuration unavailable") from exc
     db.rollback()  # Release the connection before the model waits.
+    work = [row for row in rows if row["event_id"] not in known]
     try:
-        parsed = (preparsed if preparsed is not None else
-                  parser.parse([row for row in rows if row["event_id"] not in known], mode, local_only=accept_async))
-    except module.ParseError as exc:
-        raise HTTPException(503, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        parsed = preparsed if preparsed is not None else parser.parse(
+            work, mode, local_only=accept_async, per_item_isolation=consume)
+    except (module.ParseError, ValueError) as exc:
+        if not consume:
+            raise HTTPException(503 if isinstance(exc, module.ParseError) else 422, str(exc)) from exc
+        log_ingest_failure(exc)
+        parsed = [{"event_id": row["event_id"], "status": "item_error", "error": "账单解析失败"} for row in work]
     drafts: dict[str, dict] = {}
     for draft in parsed:
         if draft["status"] != "duplicate":
@@ -300,6 +334,7 @@ def process(db, user, external, items, mode, preparsed=None, *, accept_async=Fal
     cursors: list[int] = []
     events: list[dict] = []
     now = datetime.now(timezone.utc)
+    throttle = timedelta(seconds=float(os.getenv("BILL_INGEST_THROTTLE_SECONDS", "10"))) if accept_async else timedelta()
     results = [{"event_id": key, "status": "duplicate"} for key in keys]
     # Process historical notifications in transaction time order, return the Android input order.
     def by_time(index):
@@ -314,7 +349,8 @@ def process(db, user, external, items, mode, preparsed=None, *, accept_async=Fal
         seen.add(key)
         receipt = existing_receipts.get(key)
         if consume:
-            if receipt is None or receipt.queued_payload is None or receipt.result_json is not None:
+            if (receipt is None or receipt.queued_payload is None or receipt.result_json is not None
+                    or receipt.attempts != claims[key]):
                 continue
         elif receipt is not None:
             if not (reimport and receipt.tx_id and db.get(ReadTxProjection, (ledger_id, receipt.tx_id)) is None):
@@ -327,11 +363,19 @@ def process(db, user, external, items, mode, preparsed=None, *, accept_async=Fal
         receipt = receipt or Receipt(user_id=user_id, ledger_id=ledger.id, event_id=key)
         if draft["status"] == "queued":
             receipt.queued_payload = row
-            receipt.retry_at = now
+            receipt.retry_at = now + throttle
             result["status"] = "queued"
             db.add(receipt)
             continue
         bill = draft.get("transaction")
+        if draft["status"] == "item_error":
+            if receipt.attempts >= MAX_ATTEMPTS:
+                bill = _degraded_bill(module, parser, row)
+            if bill is None:
+                defer_receipt(receipt, now, draft["error"])
+                results[index] = receipt_result(receipt)
+                continue
+            result["degraded"] = True
         if bill:
             for name, value in parser.facts(row, bill).items():
                 setattr(receipt, name, value)

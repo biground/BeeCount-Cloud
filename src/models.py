@@ -174,6 +174,34 @@ class BillNotificationReceipt(Base):
     attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
+class BillReanalyzeJob(Base):
+    __tablename__ = "bill_reanalyze_jobs"
+    __table_args__ = (
+        UniqueConstraint("user_id", "ledger_id", "item_operation_id", name="uq_bill_reanalyze_item"),
+        Index("ix_bill_reanalyze_operation", "user_id", "ledger_id", "operation_id"),
+        Index("ix_bill_reanalyze_tx", "ledger_id", "tx_id", "created_at"),
+        Index("ix_bill_reanalyze_retry", "retry_at", sqlite_where=text("retry_at IS NOT NULL"),
+              postgresql_where=text("retry_at IS NOT NULL")),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    batch_id: Mapped[str] = mapped_column(String(36), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    ledger_id: Mapped[str] = mapped_column(ForeignKey("ledgers.id", ondelete="CASCADE"))
+    operation_id: Mapped[str] = mapped_column(String(64))
+    item_operation_id: Mapped[str] = mapped_column(String(64))
+    request_hash: Mapped[str] = mapped_column(String(64))
+    tx_id: Mapped[str] = mapped_column(String(255))
+    payload_json: Mapped[dict] = mapped_column(JSON)
+    image_count: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(16))
+    result_json: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class PortfolioTradeReceipt(Base):
     __tablename__ = "portfolio_trade_receipts"
 

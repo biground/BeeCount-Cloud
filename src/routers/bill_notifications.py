@@ -4,22 +4,24 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import AwareDatetime, BaseModel, Field
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from ..concurrency import lock_ledger_for_materialize
 from ..database import SessionLocal, get_db
 from ..deps import get_current_user, require_any_scopes
 from ..models import BillNotificationReceipt as Receipt
 from ..models import Ledger, ReadTxProjection, User
 from ..security import SCOPE_APP_WRITE, SCOPE_WEB_WRITE
-from ..services.bill_notifications import log_ingest_failure, process, receipt_result, target_ledger
+from ..services.bill_notifications import LEASE, defer_receipt, log_ingest_failure, process, receipt_result, target_ledger
 from ..time_utils import as_utc
 from ..websocket_manager import broadcast_to_ledger
 from .write._shared import _broadcast_shared_resource_events
 
 router = APIRouter(dependencies=[Depends(require_any_scopes(SCOPE_APP_WRITE, SCOPE_WEB_WRITE))])
 Identifier = Annotated[str, Field(min_length=1, max_length=128)]
+BATCH_MAX = 20
 
 
 class Notification(BaseModel):
@@ -118,43 +120,56 @@ async def batch_import(body: BatchImport, request: Request, user: User = Depends
     return response
 
 
-def _claim_next(db):
-    receipt = db.scalar(select(Receipt).where(Receipt.retry_at.is_not(None)).order_by(Receipt.retry_at).limit(1))
-    if receipt is None:
-        return None, None
+def _claim_next_batch(db):
     now = datetime.now(timezone.utc)
-    delay = (as_utc(receipt.retry_at) - now).total_seconds()
-    if delay > 0:
-        return None, delay
-    key = (receipt.user_id, receipt.ledger_id, receipt.event_id)
-    payload, attempt = receipt.queued_payload, receipt.attempts + 1
-    # Reserve the row while releasing SQLite before the model call. An interrupted claim expires.
-    claimed = db.execute(update(Receipt).where(
-        Receipt.user_id == key[0], Receipt.ledger_id == key[1], Receipt.event_id == key[2],
-        Receipt.retry_at == receipt.retry_at,
-    ).values(attempts=attempt, retry_at=now + timedelta(minutes=11))).rowcount
+    pending = (Receipt.retry_at.is_not(None), Receipt.queued_payload.is_not(None), Receipt.result_json.is_(None))
+    eligible = (*pending, or_(Receipt.attempts == 0, Receipt.retry_at <= now))
+    isolated = Receipt.attempts >= 3
+    due = func.min(Receipt.retry_at)
+    group = db.execute(select(Receipt.user_id, Receipt.ledger_id, isolated).where(*eligible)
+                       .group_by(Receipt.user_id, Receipt.ledger_id, isolated)
+                       .having(or_(due <= now, func.count() >= BATCH_MAX)).order_by(due).limit(1)).first()
+    if group is None:
+        next_due = db.scalar(select(due).where(*pending))
+        return None, max(0.05, (as_utc(next_due) - now).total_seconds()) if next_due else None
+    user_id, ledger_id, isolated_retry = group
+    receipts = db.scalars(select(Receipt).where(*eligible, Receipt.user_id == user_id,
+                          Receipt.ledger_id == ledger_id, isolated == isolated_retry)
+                          .order_by(Receipt.attempts, Receipt.retry_at, Receipt.event_id)
+                          .limit(1 if isolated_retry else BATCH_MAX)).all()
+    payloads, attempts = [], {}
+    for receipt in receipts:
+        attempt = receipt.attempts + 1
+        claimed = db.execute(update(Receipt).where(
+            Receipt.user_id == user_id, Receipt.ledger_id == ledger_id, Receipt.event_id == receipt.event_id,
+            Receipt.retry_at == receipt.retry_at, Receipt.attempts == receipt.attempts,
+        ).values(attempts=attempt, retry_at=now + LEASE).execution_options(synchronize_session=False)).rowcount
+        if claimed:
+            payloads.append(receipt.queued_payload)
+            attempts[receipt.event_id] = attempt
     db.commit()
-    return (key, payload, attempt) if claimed else None, 0
+    return (user_id, ledger_id, payloads, attempts) if payloads else None, 0
 
 
-def _execute_job(db, job):
-    key, payload, attempt = job
+def _execute_batch(db, batch):
+    user_id, ledger_id, payloads, attempts = batch
     try:
-        user, ledger = db.get(User, key[0]), db.get(Ledger, key[1])
+        user, ledger = db.get(User, user_id), db.get(Ledger, ledger_id)
         if user is None or not user.is_enabled or ledger is None:
             raise HTTPException(403, "Notification access removed")
-        return process(db, user, ledger.external_id, [payload], "notifications", queued_ledger_id=ledger.id)
+        return process(db, user, ledger.external_id, payloads, "notifications",
+                       queued_ledger_id=ledger_id, claims=attempts)
     except Exception as exc:
         log_ingest_failure(exc)
         db.rollback()
-        receipt = db.get(Receipt, key)
-        if receipt and receipt.attempts == attempt and receipt.queued_payload and receipt.result_json is None:
-            if attempt >= 8 or isinstance(exc, HTTPException) and exc.status_code < 500:
-                receipt.result_json = {"event_id": key[2], "status": "failed"}
-                receipt.retry_at = None
-            else:
-                receipt.retry_at = datetime.now(timezone.utc) + timedelta(seconds=min(3600, 30 * 2 ** (attempt - 1)))
-            db.commit()
+        lock_ledger_for_materialize(db, ledger_id)
+        now = datetime.now(timezone.utc)
+        terminal = isinstance(exc, HTTPException) and exc.status_code < 500
+        for event_id, attempt in attempts.items():
+            receipt = db.get(Receipt, (user_id, ledger_id, event_id))
+            if receipt and receipt.attempts == attempt and receipt.retry_at is not None:
+                defer_receipt(receipt, now, "账单入账失败", terminal=terminal)
+        db.commit()
         return None
 
 
@@ -164,9 +179,9 @@ async def consume_pending(app):
         wake.clear()
         try:
             with SessionLocal() as db:
-                job, delay = await run_in_threadpool(_claim_next, db)
-                if job:
-                    output = await run_in_threadpool(_execute_job, db, job)
+                batch, delay = await run_in_threadpool(_claim_next_batch, db)
+                if batch:
+                    output = await run_in_threadpool(_execute_batch, db, batch)
                     if output:
                         await _publish(app, db, output)
                     continue
